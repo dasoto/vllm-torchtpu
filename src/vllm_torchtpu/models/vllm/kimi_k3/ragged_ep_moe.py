@@ -432,7 +432,9 @@ def prebuild_ragged_ep_moe(
     mesh_idx = ep_mesh_index()
     if mesh_idx is None:
         return None
-    rank_buf = _get_rank_buffer(layer.w13_weight.device, int(mesh_idx))
+    from .kiloblox_ep_moe import get_ep_tp_meta_buffer
+
+    rank_buf = get_ep_tp_meta_buffer(layer.w13_weight.device, int(mesh_idx))
 
     order = ep_rank_order()
     mesh_expert_order = (

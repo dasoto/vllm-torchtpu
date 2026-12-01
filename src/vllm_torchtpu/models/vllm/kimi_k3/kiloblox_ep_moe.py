@@ -1018,8 +1018,8 @@ def make_kiloblox_ep_moe_local_fn(
         w2_l: jax.Array,
         w1_scale_l: jax.Array,
         w2_scale_l: jax.Array,
-        norm_scale: jax.Array,  # [hidden] (ignored when apply_norm=False)
         tp_meta: jax.Array,  # [1, tp_size + 2] int32: [my_mesh_id, my_tp_slot, *peers]
+        norm_scale: jax.Array,  # [hidden] (ignored when apply_norm=False)
     ) -> jax.Array:
         rows_per_group, hidden = x_dp.shape
         assert hidden % _ALIGNMENT == 0, f"hidden={hidden} must be divisible by 8"
@@ -1202,13 +1202,27 @@ def make_kiloblox_ep_moe_local_fn(
     return local_fn
 
 
-def _get_tp_meta_buffer(
-    device: torch.device, tp_meta_vals: tuple[int, ...]
-) -> torch.Tensor:
-    key = (device, tp_meta_vals)
+def get_ep_tp_meta_buffer(device: torch.device, mesh_idx: int) -> torch.Tensor:
+    """Return the shared per-device ``[1, tp_size + 2]`` (or ``[1, 1]``) int32
+    metadata tensor ``[mesh_idx, my_tp_slot, *tp_group]``.
+
+    Shared by both :mod:`kiloblox_ep_moe` and :mod:`ragged_ep_moe` (which reads
+    ``buf[0, 0] == mesh_idx``) so decode (Kiloblox) and SP prefill (Ragged A2A)
+    Dynamo traces lift the exact same tensor object and placeholder signature.
+    """
+    vals: tuple[int, ...] = (int(mesh_idx),)
+    try:
+        groups = ep_token_replica_groups(is_sequence_parallel=False)
+    except Exception:
+        groups = ()
+    for grp in groups:
+        if mesh_idx in grp:
+            vals = (int(mesh_idx), grp.index(mesh_idx), *grp)
+            break
+    key = (device, vals)
     buf = _TP_META_BUFFERS.get(key)
     if buf is None:
-        buf = torch.tensor([list(tp_meta_vals)], dtype=torch.int32, device=device)
+        buf = torch.tensor([list(vals)], dtype=torch.int32, device=device)
         _TP_META_BUFFERS[key] = buf
     return buf
 
@@ -1258,9 +1272,7 @@ def prebuild_kiloblox_ep_moe(
     if my_group is None:
         return None
     tp_size = len(my_group)
-    my_tp_slot = my_group.index(mesh_idx)
-    tp_meta_vals = (mesh_idx, my_tp_slot, *my_group)
-    tp_meta_buf = _get_tp_meta_buffer(layer.w13_weight.device, tp_meta_vals)
+    tp_meta_buf = get_ep_tp_meta_buffer(layer.w13_weight.device, int(mesh_idx))
 
     order = ep_rank_order()
     mesh_expert_order = (
@@ -1308,8 +1320,8 @@ def prebuild_kiloblox_ep_moe(
         P(EP_AXIS_NAME),
         P(EP_AXIS_NAME),
         P(EP_AXIS_NAME),
-        P(),
         P(EP_AXIS_NAME, None),
+        P(),
     )
     out_spec = P(EP_AXIS_NAME, None)
 
@@ -1321,8 +1333,8 @@ def prebuild_kiloblox_ep_moe(
         w2: jax.Array,
         w1_scale: jax.Array,
         w2_scale: jax.Array,
-        norm_scale: jax.Array,
         tp_meta: jax.Array,
+        norm_scale: jax.Array,
     ) -> jax.Array:
         return jax.shard_map(
             local_fn,
@@ -1330,7 +1342,7 @@ def prebuild_kiloblox_ep_moe(
             in_specs=in_specs,
             out_specs=out_spec,
             check_vma=False,
-        )(latent, weights, ids, w1, w2, w1_scale, w2_scale, norm_scale, tp_meta)
+        )(latent, weights, ids, w1, w2, w1_scale, w2_scale, tp_meta, norm_scale)
 
     op_name = (
         "pallas::kimi_kiloblox_ep_moe"
@@ -1392,7 +1404,7 @@ def run_kiloblox_ep_moe(
         layer.w2_weight,
         layer.w13_weight_scale,
         layer.w2_weight_scale,
-        scale_t,
         tp_meta_buf,
+        scale_t,
     )
     return out, apply_norm
