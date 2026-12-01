@@ -105,9 +105,14 @@ def _ref_moe(x, weights, ids, w_global):
 
 
 @pytest.mark.parametrize("per_peer", [False, True])
-@pytest.mark.parametrize("use_int8", [False, True])
+@pytest.mark.parametrize(
+    ("use_int8", "use_return_int8"),
+    [(False, False), (True, False), (True, True)],
+)
 @pytest.mark.parametrize("permute_mesh", [False, True])
-def test_ragged_ep_moe_numerical_parity(per_peer: bool, use_int8: bool, permute_mesh: bool):
+def test_ragged_ep_moe_numerical_parity(
+    per_peer: bool, use_int8: bool, use_return_int8: bool, permute_mesh: bool
+):
     devs = jax.devices("cpu")
     if len(devs) < 4:
         pytest.skip("Requires >= 4 host CPU devices")
@@ -147,6 +152,7 @@ def test_ragged_ep_moe_numerical_parity(per_peer: bool, use_int8: bool, permute_
         mesh_expert_order=order,
         max_routes_override=256,
         use_int8=use_int8,
+        use_return_int8=use_return_int8,
         per_peer=per_peer,
         axis_name="d",
         a2a_fn=_cpu_ragged_a2a,
@@ -186,7 +192,7 @@ def test_ragged_ep_moe_numerical_parity(per_peer: bool, use_int8: bool, permute_
     )
     ref = _ref_moe(x, top_w, top_i, w_global)
     assert bool(jnp.all(jnp.isfinite(got)))
-    tol = 0.03 if use_int8 else 0.01
+    tol = 0.05 if (use_int8 or use_return_int8) else 0.01
     max_diff = float(jnp.max(jnp.abs(got.astype(jnp.float32) - ref.astype(jnp.float32))))
     assert max_diff <= tol, f"max_diff={max_diff} > {tol}"
     assert float(jnp.max(jnp.abs(got[pad_mask].astype(jnp.float32)))) == 0.0

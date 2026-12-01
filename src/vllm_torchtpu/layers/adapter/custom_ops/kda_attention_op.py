@@ -308,8 +308,8 @@ def _check_kda_abi(
         or output_gate.dtype != mixed_qkv.dtype
     ):
         raise TypeError("KDA activations must have one common dtype")
-    if recurrent_state.dtype != jnp.float32:
-        raise TypeError("KDA recurrent state must be float32")
+    if recurrent_state.dtype not in (jnp.float32, jnp.bfloat16):
+        raise TypeError("KDA recurrent state must be float32 or bfloat16")
     if a_log.dtype != jnp.float32 or dt_bias.dtype != jnp.float32:
         raise TypeError("KDA A_log and dt_bias must be float32")
     if (
@@ -631,7 +631,10 @@ def _pooled_kda_core(
         )
 
     # SSM region [0, ssm_tokens): typed view with one head_dim-wide lane group
-    # per typed row, upcast to fp32 for GDN v3 execution.
+    # per typed row. GDN v3 natively accepts both fp32 and bf16 recurrent
+    # states (upcasting on load and rounding on store inside the kernel), so
+    # keep bf16 states native to avoid full-buffer f32 conversion and 2x HBM
+    # state traffic across all KDA layers.
     ssm_gathered = pool_adapters.gather_region(
         pool,
         state_indices,
@@ -642,10 +645,13 @@ def _pooled_kda_core(
         split=split,
     )
     ssm_rows = num_heads * head_dim
+    ssm_kernel_dtype = (
+        ssm_dtype if ssm_dtype in (jnp.float32, jnp.bfloat16) else jnp.float32
+    )
     ssm_local = (
         ssm_gathered[:, :ssm_rows, :]
         .reshape(num_reqs, num_heads, head_dim, head_dim)
-        .astype(jnp.float32)
+        .astype(ssm_kernel_dtype)
     )
 
     # Stage-3 stores whole, padded prefill-head shards in rank order. Each

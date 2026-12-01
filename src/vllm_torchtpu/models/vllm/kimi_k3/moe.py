@@ -50,6 +50,12 @@ from vllm_torchtpu.layers.adapter.moe_hierarchical import (
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 
 from .collective_ops import FusedPrefillCollectives, GenericSPCollectives
+from .kiloblox_ep_moe import (
+    KILOBLOX_EP_MOE_OP_ATTR,
+    kiloblox_ep_moe_supported,
+    prebuild_kiloblox_ep_moe,
+    run_kiloblox_ep_moe,
+)
 from .layers import KimiMLP
 from .ragged_ep_moe import ragged_ep_moe_supported, run_ragged_ep_moe
 
@@ -399,6 +405,31 @@ class KimiMoE(nn.Module):
                 torch.tensor([self.tp_rank], dtype=torch.long, device=device),
                 persistent=False,
             )
+        routed = self.experts.routed_experts
+        method = getattr(routed, "quant_method", None)
+        if (
+            self.use_ep
+            and envs.TPU_K3_MOE_KILOBLOX_DECODE
+            and method is not None
+            and hasattr(routed, "w13_weight")
+            and routed.w13_weight.device.type == "tpu"
+            and getattr(method, "_tpu_activation_str", None) is not None
+        ):
+            setattr(
+                method,
+                KILOBLOX_EP_MOE_OP_ATTR,
+                prebuild_kiloblox_ep_moe(
+                    routed,
+                    activation=method._tpu_activation_str,
+                    rhs_quant_dtype=getattr(method, "_rhs_quant_dtype", None),
+                    apply_norm=self.routed_expert_norm is not None,
+                    rms_norm_eps=(
+                        float(self.routed_expert_norm.variance_epsilon)
+                        if self.routed_expert_norm is not None
+                        else 1e-5
+                    ),
+                ),
+            )
 
     def forward(
         self,
@@ -413,9 +444,49 @@ class KimiMoE(nn.Module):
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
-        output = self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        routed = self.experts.routed_experts
+        method = getattr(routed, "quant_method", None)
+        use_kiloblox = (
+            method is not None
+            and kiloblox_ep_moe_supported(method)
+            and hidden_states.shape[0] <= envs.TPU_K3_MOE_KILOBLOX_MAX_TOKENS
+        )
+        norm_applied = False
+        if use_kiloblox:
+            method_typed = cast(
+                "VllmCompressedTensorsW4ANMxfp4MoEMethod", method
+            )
+            latent = hidden_states
+            if self.routed_expert_down_proj is not None:
+                latent, _ = self.routed_expert_down_proj(latent)
+            weights, ids = moe_routing.route(
+                routed,
+                latent,
+                router_logits,
+                topk_weights_float32=method_typed._tpu_topk_weights_float32,
+            )
+            if padding_mask is not None:
+                weights = torch.where(
+                    padding_mask[:, None], torch.zeros_like(weights), weights
+                )
+            else:
+                ids, weights = token_padding.zero_routing_weights_for_padding(
+                    ids.to(torch.int32), weights, is_local_tensor=False
+                )
+            norm_w = (
+                self.routed_expert_norm.weight
+                if self.routed_expert_norm is not None
+                else None
+            )
+            output, norm_applied = run_kiloblox_ep_moe(
+                method_typed, routed, latent, weights, ids, norm_w
+            )
+        else:
+            output = self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
         if self._fuse_tp_up_proj:
-            if self.routed_expert_norm is not None:
+            if self.routed_expert_norm is not None and not norm_applied:
                 output = self.routed_expert_norm(output)
             assert self.routed_expert_up_proj is not None
             assert self._tp_rank_buf is not None
@@ -428,6 +499,13 @@ class KimiMoE(nn.Module):
             if self.shared_experts is not None:
                 output = output + self.shared_experts(hidden_states)
             output = tensor_model_parallel_all_reduce(output)
+        elif use_kiloblox:
+            if self.routed_expert_norm is not None and not norm_applied:
+                output = self.routed_expert_norm(output)
+            if self.routed_expert_up_proj is not None:
+                output, _ = self.routed_expert_up_proj(output)
+            if self.shared_experts is not None:
+                output = output + self.shared_experts(hidden_states)
         return output.view(num_tokens, hidden_size)
 
     def _forward_expert_parallel(
@@ -465,6 +543,7 @@ class KimiMoE(nn.Module):
             else:
                 latent, _ = self.routed_expert_down_proj(latent)
         routed = self.experts.routed_experts
+        norm_applied = False
         if isinstance(group, GenericSPCollectives):
             method = cast(
                 "VllmCompressedTensorsW4ANMxfp4MoEMethod", routed.quant_method
@@ -480,14 +559,35 @@ class KimiMoE(nn.Module):
                     padding_mask[:, None], torch.zeros_like(weights), weights
                 )
             moe_chunks = getattr(self, "sp_moe_chunks", 1) if sequence_parallel else 1
+            use_kiloblox_decode = (
+                not sequence_parallel
+                and kiloblox_ep_moe_supported(method)
+                and latent.shape[0] <= envs.TPU_K3_MOE_KILOBLOX_MAX_TOKENS
+            )
             use_ragged_sp = sequence_parallel and ragged_ep_moe_supported(method)
             use_ragged_decode = (
                 not sequence_parallel
+                and not use_kiloblox_decode
                 and envs.TPU_K3_GENERIC_SP_RAGGED_A2A_DECODE
                 and ragged_ep_moe_supported(method)
                 and latent.shape[0] % group.world_size == 0
             )
-            if use_ragged_sp or use_ragged_decode:
+            if use_kiloblox_decode:
+                if padding_mask is None:
+                    ids, weights = token_padding.zero_routing_weights_for_padding(
+                        ids.to(torch.int32),
+                        weights,
+                        is_local_tensor=False,
+                    )
+                norm_w = (
+                    self.routed_expert_norm.weight
+                    if self.routed_expert_norm is not None
+                    else None
+                )
+                output, norm_applied = run_kiloblox_ep_moe(
+                    method, routed, latent, weights, ids, norm_w
+                )
+            elif use_ragged_sp or use_ragged_decode:
                 if padding_mask is None:
                     ids, weights = token_padding.zero_routing_weights_for_padding(
                         ids.to(torch.int32),
@@ -607,7 +707,7 @@ class KimiMoE(nn.Module):
                 if sequence_parallel
                 else group.all_reduce(output)
             )
-        if self.routed_expert_norm is not None:
+        if self.routed_expert_norm is not None and not norm_applied:
             output = self.routed_expert_norm(output)
         if getattr(self, "_fuse_generic_sp_up_proj", False):
             assert self.routed_expert_up_proj is not None

@@ -31,6 +31,8 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     InputConfigs,
     TileSizes,
     _decode_e2m1_u4,
+    _decode_e2m1_u4_b11_lut,
+    _decode_e2m1_u4_bf16_lut,
     apply_act_fn,
     calculate_tiling,
     gmm_v2,
@@ -107,6 +109,32 @@ def test_decode_e2m1_u4_bit_exact_all_nibbles(target_dtype):
     )
 
 
+def test_decode_e2m1_u4_b11_and_bf16_lut_exact_all_nibbles():
+    raw_bytes = jnp.arange(256, dtype=jnp.uint8).reshape(16, 16)
+    fp4_ref = jax.lax.bitcast_convert_type(raw_bytes, jnp.float4_e2m1fn).reshape(32, 16)
+    u4 = jax.lax.bitcast_convert_type(fp4_ref, jnp.uint4)
+
+    got_b11 = _decode_e2m1_u4_b11_lut(u4)
+    assert got_b11.dtype == jnp.float8_e4m3b11fnuz
+    assert not bool(jnp.any(jnp.isnan(got_b11.astype(jnp.float32))))
+    np.testing.assert_array_equal(
+        np.asarray(got_b11.astype(jnp.float32)),
+        np.asarray(fp4_ref.astype(jnp.float32)),
+    )
+    got_masked = _decode_e2m1_u4_b11_lut(u4, valid_k=17)
+    np.testing.assert_array_equal(
+        np.asarray(got_masked[17:].astype(jnp.float32)),
+        np.zeros((15, 16), dtype=np.float32),
+    )
+
+    got_bf16 = _decode_e2m1_u4_bf16_lut(u4)
+    assert got_bf16.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(
+        np.asarray(got_bf16.astype(jnp.float32)),
+        np.asarray(fp4_ref.astype(jnp.float32)),
+    )
+
+
 def test_calculate_tiling_v6e_fp4_prefill_uses_1024_tile_m(monkeypatch):
     lhs_cfgs = InputConfigs(
         quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16
@@ -170,6 +198,15 @@ def test_calculate_tiling_v6e_fp4_prefill_uses_1024_tile_m(monkeypatch):
     assert two_bucket_decode == TileSizes(
         tile_m=128, tile_k=3584, tile_n=3072, bucket_base=64
     )
+    monkeypatch.setenv("TPU_GMM_V6E_DECODE_TILE_M", "32")
+    monkeypatch.setenv("TPU_GMM_V6E_DECODE_MAX_BUCKETS", "1")
+    decode_tm32 = calculate_tiling(
+        decode_dims, lhs_cfgs, rhs_cfgs, vmem_limit, fuse_act="situ:4.0:25.0"
+    )
+    assert decode_tm32 == TileSizes(
+        tile_m=32, tile_k=3584, tile_n=3072, bucket_base=32
+    )
+    monkeypatch.delenv("TPU_GMM_V6E_DECODE_TILE_M")
     monkeypatch.delenv("TPU_GMM_V6E_PREFILL_TILE_M")
     monkeypatch.delenv("TPU_GMM_V6E_PREFILL_MAX_BUCKETS")
     monkeypatch.delenv("TPU_GMM_V6E_DECODE_MAX_BUCKETS")

@@ -97,6 +97,50 @@ def _decode_e2m1_u4(u4_val: jax.Array, target_dtype: jnp.dtype) -> jax.Array:
     return f32.astype(target_dtype)
 
 
+def _decode_e2m1_u4_b11_lut(
+    u4_val: jax.Array, valid_k: int | None = None
+) -> jax.Array:
+    """Bit-exact E2M1 u4 -> float8_e4m3b11fnuz relabel via 8-bit VPU gather.
+
+    Every non-zero E2M1 value embeds bit-identically in ``float8_e4m3b11fnuz``
+    (bias 11, 3-bit mantissa; ``-0.0`` folds to ``+0.0`` since ``0x80`` is NaN
+    in fnuz). On TPU v6e (Ghostlite), feeding ``float8_e4m3b11fnuz`` directly
+    into ``jnp.matmul(bf16, f8e4m3b11fnuz)`` uses the hardware MXU gain latch
+    (``vmatprep.subr.f8e4m3b11.bf16``) and replaces the ~13-op uint32->f32->bf16
+    VPU dequant chain with a single native 8-bit ``vperm.slane`` table lookup.
+    """
+    tn = u4_val.shape[1]
+    c = lax.broadcasted_iota(jnp.int32, (16, tn), 0)
+    mag = c & 7
+    body = jnp.where(mag == 1, 0x50, 4 * mag + 80)
+    tbl = jnp.where(mag == 0, 0, ((c >> 3) << 7) | body).astype(jnp.uint8)
+    idx = u4_val.astype(jnp.uint8)
+    out_u8 = jnp.take_along_axis(
+        tbl, idx, axis=0, mode="promise_in_bounds", wrap_negative_indices=False
+    )
+    if valid_k is not None:
+        mask = lax.broadcasted_iota(jnp.int32, out_u8.shape, 0) < valid_k
+        out_u8 = jnp.where(mask, out_u8, jnp.uint8(0))
+    return lax.bitcast_convert_type(out_u8, jnp.float8_e4m3b11fnuz)
+
+
+def _decode_e2m1_u4_bf16_lut(u4_val: jax.Array) -> jax.Array:
+    """Bit-exact E2M1 u4 -> bfloat16 decode via native 16-bit VPU gather."""
+    tn = u4_val.shape[1]
+    c = lax.broadcasted_iota(jnp.int32, (16, tn), 0)
+    sign = (c & 8) << 28
+    mag = c & 7
+    body = jnp.where(mag == 1, 0x3F000000, 0x3F000000 + (mag << 22))
+    body = jnp.where(mag == 0, 0, body)
+    tbl = lax.bitcast_convert_type(
+        (sign | body).astype(jnp.uint32), jnp.float32
+    ).astype(jnp.bfloat16)
+    idx = u4_val.astype(jnp.int16)
+    return jnp.take_along_axis(
+        tbl, idx, axis=0, mode="promise_in_bounds", wrap_negative_indices=False
+    )
+
+
 def interleave_lane(lhs: jax.Array, rhs: jax.Array) -> jax.Array:
     """Interleaves two arrays along lane dim at zero-cost."""
     assert lhs.shape == rhs.shape
@@ -516,13 +560,29 @@ def inner_kernel(
                 mask_rhs = lax.broadcasted_iota(jnp.int32, tiled_rhs.shape, 0) < valid_k
                 tiled_rhs = jnp.where(mask_rhs, tiled_rhs, 0)
 
+        use_b11_lut = (
+            is_emulated_e2m1
+            and int(os.environ.get("TPU_GMM_V6E_B11_LUT", "1") or "0") != 0
+            and cfgs.lhs_cfgs.dtype == jnp.bfloat16
+        )
+
         def _prepare_emulated_e2m1_strip(
             start_n: int, end_n: int, col_size: int
         ) -> tuple[jax.Array, int]:
-            strip_rhs = _decode_e2m1_u4(
-                tiled_rhs[:, start_n:end_n], cfgs.lhs_cfgs.dtype
-            )
+            u4_strip = tiled_rhs[:, start_n:end_n]
             eff_qbs = rhs_qbs
+            if (
+                use_b11_lut
+                and not cfgs.rhs_cfgs.should_dequantize_before_matmul
+                and not cfgs.lhs_cfgs.should_quantize
+            ):
+                mask_k = valid_k if (is_last_k_step and valid_k != 0) else None
+                strip_rhs = _decode_e2m1_u4_b11_lut(u4_strip, valid_k=mask_k)
+                return strip_rhs, eff_qbs
+            if use_b11_lut:
+                strip_rhs = _decode_e2m1_u4_bf16_lut(u4_strip)
+            else:
+                strip_rhs = _decode_e2m1_u4(u4_strip, cfgs.lhs_cfgs.dtype)
             if cfgs.rhs_cfgs.should_dequantize_before_matmul:
                 strip_scale = tiled_rhs_ref.get_scale(replicate_size=rhs_qbs)[
                     :, :, start_n:end_n
@@ -1057,6 +1117,12 @@ def calculate_tiling(
             os.environ.get("TPU_GMM_V6E_PREFILL_TILE_M", "0") or "0"
         )
         tile_m = prefill_tile_m_override if prefill_tile_m_override > 0 else 512
+    elif is_v6e_fp4:
+        decode_tile_m_override = int(
+            os.environ.get("TPU_GMM_V6E_DECODE_TILE_M", "0") or "0"
+        )
+        if decode_tile_m_override > 0:
+            tile_m = decode_tile_m_override
     tile_m = min(tile_m, dims.size_m)
 
     # To avoid stalling MXU, we add some buffer room where tile_n cannot go

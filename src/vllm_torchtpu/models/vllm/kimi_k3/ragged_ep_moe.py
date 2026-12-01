@@ -102,6 +102,39 @@ def _sort_local_routes(
     return sorted_pos, inv_perm
 
 
+def _int8_packed_width(hidden: int) -> int:
+    """Return packed int8 row width holding ``hidden`` int8 values + 4-byte f32 scale."""
+    if hidden >= 128:
+        return ((hidden + 4 + 127) // 128) * 128
+    return hidden + 4
+
+
+def _pack_int8_with_scale(x: jax.Array) -> jax.Array:
+    """Quantize ``[rows, hidden]`` activations to int8 and append the f32 row scale."""
+    rows, hidden = x.shape
+    x_f32 = x.astype(jnp.float32)
+    amax = jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True)
+    row_scale = jnp.maximum(amax * (1.0 / 127.0), 1e-12)
+    q = jnp.clip(jnp.round(x_f32 / row_scale), -127.0, 127.0).astype(jnp.int8)
+    scale_bytes = jax.lax.bitcast_convert_type(row_scale, jnp.int8).reshape(rows, 4)
+    tail_width = _int8_packed_width(hidden) - hidden
+    if tail_width > 4:
+        scale_bytes = jnp.pad(scale_bytes, ((0, 0), (0, tail_width - 4)))
+    return jnp.concatenate([q, scale_bytes], axis=1)
+
+
+def _unpack_int8_with_scale(
+    packed: jax.Array, hidden: int, out_dtype: Any
+) -> jax.Array:
+    """Unpack ``[rows, packed_width]`` int8 + trailing 4-byte f32 scale."""
+    rows = packed.shape[0]
+    q = packed[:, :hidden]
+    scale = jax.lax.bitcast_convert_type(
+        packed[:, hidden : hidden + 4].reshape(rows, 1, 4), jnp.float32
+    ).reshape(rows, 1)
+    return (q.astype(jnp.float32) * scale).astype(out_dtype)
+
+
 def make_ragged_ep_moe_local_fn(
     *,
     ep_size: int,
@@ -113,6 +146,7 @@ def make_ragged_ep_moe_local_fn(
     max_routes_override: int,
     use_int8: bool,
     per_peer: bool,
+    use_return_int8: bool = False,
     axis_name: str = EP_AXIS_NAME,
     a2a_fn: Callable[..., jax.Array] = jax.lax.ragged_all_to_all,
     expert_compute_fn: Callable[..., jax.Array] | None = None,
@@ -198,9 +232,14 @@ def make_ragged_ep_moe_local_fn(
         tok_idx = sorted_pos // topk
 
         send_sizes = _mxu_expert_histogram(sort_keys, e_total)
-        counts_all = jax.lax.all_gather(
-            send_sizes, axis_name, axis=0, tiled=False
-        )  # [ep, e_total]
+        if m_send <= 32767:
+            counts_all = jax.lax.all_gather(
+                send_sizes.astype(jnp.uint16), axis_name, axis=0, tiled=False
+            ).astype(jnp.int32)  # [ep, e_total]
+        else:
+            counts_all = jax.lax.all_gather(
+                send_sizes, axis_name, axis=0, tiled=False
+            )  # [ep, e_total]
         counts_sde = counts_all.reshape(ep_size, ep_size, e_local)
         sender_end = jnp.cumsum(counts_all, axis=1)
         sender_start = sender_end - counts_all  # [ep, e_total]
@@ -263,33 +302,18 @@ def make_ragged_ep_moe_local_fn(
             group_sizes = eff_dse[me].sum(axis=0)
 
         if use_int8:
-            x_f32 = x_l.astype(jnp.float32)
-            amax = jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True)
-            row_scale = jnp.maximum(amax * (1.0 / 127.0), 1e-12)
-            q_l = jnp.clip(jnp.round(x_f32 / row_scale), -127.0, 127.0).astype(
-                jnp.int8
-            )
-            send_q = q_l[tok_idx]
-            send_s = row_scale[tok_idx]
-            recv_q = a2a_fn(
-                send_q,
-                jnp.zeros((r_cap, hidden), dtype=jnp.int8),
+            packed_l = _pack_int8_with_scale(x_l)
+            send_packed = packed_l[tok_idx]
+            recv_packed = a2a_fn(
+                send_packed,
+                jnp.zeros((r_cap, packed_l.shape[1]), dtype=jnp.int8),
                 fwd_in_off,
                 fwd_send_sz,
                 fwd_out_off,
                 fwd_recv_sz,
                 axis_name=axis_name,
             )
-            recv_s = a2a_fn(
-                send_s,
-                jnp.zeros((r_cap, 1), dtype=jnp.float32),
-                fwd_in_off,
-                fwd_send_sz,
-                fwd_out_off,
-                fwd_recv_sz,
-                axis_name=axis_name,
-            )
-            recv_buf = (recv_q.astype(jnp.float32) * recv_s).astype(out_dtype)
+            recv_buf = _unpack_int8_with_scale(recv_packed, hidden, out_dtype)
         else:
             send_buf = x_l[tok_idx]
             recv_buf = a2a_fn(
@@ -333,15 +357,28 @@ def make_ragged_ep_moe_local_fn(
                 recv_buf, w1_l, w2_l, w1_scale_l, w2_scale_l, group_sizes
             )
 
-        back_buf = a2a_fn(
-            gmm_out,
-            jnp.zeros((m_send, hidden), dtype=out_dtype),
-            rev_in_off,
-            rev_send_sz,
-            rev_out_off,
-            rev_recv_sz,
-            axis_name=axis_name,
-        )
+        if use_return_int8:
+            packed_out = _pack_int8_with_scale(gmm_out)
+            back_packed = a2a_fn(
+                packed_out,
+                jnp.zeros((m_send, packed_out.shape[1]), dtype=jnp.int8),
+                rev_in_off,
+                rev_send_sz,
+                rev_out_off,
+                rev_recv_sz,
+                axis_name=axis_name,
+            )
+            back_buf = _unpack_int8_with_scale(back_packed, hidden, out_dtype)
+        else:
+            back_buf = a2a_fn(
+                gmm_out,
+                jnp.zeros((m_send, hidden), dtype=out_dtype),
+                rev_in_off,
+                rev_send_sz,
+                rev_out_off,
+                rev_recv_sz,
+                axis_name=axis_name,
+            )
         unpermuted = back_buf[inv_perm].reshape(t_local, topk, hidden)
         combined = (
             unpermuted.astype(jnp.float32)
@@ -404,6 +441,7 @@ def prebuild_ragged_ep_moe(
     topk = int(layer.moe_config.experts_per_token)
     max_routes_override = int(envs.VLLM_TPU_MOE_EP_MAX_ROUTES)
     use_int8 = bool(envs.TPU_K3_GENERIC_SP_RAGGED_A2A_INT8)
+    use_return_int8 = bool(envs.TPU_K3_GENERIC_SP_RAGGED_A2A_RETURN_INT8)
     per_peer = bool(envs.TPU_K3_GENERIC_SP_RAGGED_A2A_PER_PEER)
 
     key = (
@@ -416,6 +454,7 @@ def prebuild_ragged_ep_moe(
         mesh_expert_order,
         max_routes_override,
         use_int8,
+        use_return_int8,
         per_peer,
     )
     cached = _OPS.get(key)
@@ -431,6 +470,7 @@ def prebuild_ragged_ep_moe(
         mesh_expert_order=mesh_expert_order,
         max_routes_override=max_routes_override,
         use_int8=use_int8,
+        use_return_int8=use_return_int8,
         per_peer=per_peer,
     )
     in_specs = (
@@ -478,12 +518,13 @@ def prebuild_ragged_ep_moe(
     op.register_fake(lambda latent, *_args: torch.empty_like(latent))
     _OPS[key] = op
     logger.info_once(
-        "Ragged EP MoE armed | ep=%d e_local=%d topk=%d act=%s int8=%s per_peer=%s max_routes=%d",
+        "Ragged EP MoE armed | ep=%d e_local=%d topk=%d act=%s int8=%s ret_int8=%s per_peer=%s max_routes=%d",
         ep_size,
         e_local,
         topk,
         activation,
         use_int8,
+        use_return_int8,
         per_peer,
         max_routes_override,
     )
