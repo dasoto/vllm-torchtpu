@@ -324,7 +324,8 @@ def _global_barrier_and_allocate(
         exit_recv_sem=pltpu.SemaphoreType.DMA(()),
     )
 
-    def kernel(*_: Any) -> None:
+    def kernel(x_ref: Any, *_: Any) -> None:
+        del x_ref
         barrier_sem = pltpu.get_barrier_semaphore()
         for i in range(axis_size):
             pl.semaphore_signal(
@@ -338,6 +339,7 @@ def _global_barrier_and_allocate(
     ):
         return pl.pallas_call(
             kernel,
+            in_specs=(pl.BlockSpec(memory_space=pl.ANY),),
             out_specs=jax.tree.map(_block_spec_from_array, to_alloc),
             out_shape=jax.tree.map(
                 lambda leaf: pltpu.SMEM(leaf.shape, dtype=leaf.dtype)
@@ -347,7 +349,6 @@ def _global_barrier_and_allocate(
             ),
             compiler_params=pltpu.CompilerParams(
                 collective_id=_FORWARD_COLLECTIVE_ID,
-                has_side_effects=pltpu.SideEffectType.DATAFLOW_SIDE_EFFECTING,
                 flags=(
                     dict(
                         XLA_TPU_STORE_TO_LOAD_FORWARDING_WINDOW=99999,
@@ -358,13 +359,14 @@ def _global_barrier_and_allocate(
                 ),
             ),
             name="kiloblox_barrier_allocate",
-        )()
+        )(x)
 
 
 def _start_forward_a2a(
     x: jax.Array,  # [K * Bps, ALIGN, D/ALIGN]
     expert_choices: jax.Array,  # [K * Bps] u32
     recv_state: ReceiveState,
+    tp_meta: jax.Array,  # [1, tp_size + 2] i32: [my_mesh_id, my_tp_slot, *peers]
     *,
     bps: int,
     groups_per_device: int,
@@ -381,6 +383,7 @@ def _start_forward_a2a(
     def kernel(
         x_ref: Any,
         expert_choices_ref: Any,
+        tp_meta_ref: Any,
         recv_state_ref: ReceiveState,
         received_ref: ReceivedDataSources,
         zero_recv_offsets_ref: Any,
@@ -392,7 +395,7 @@ def _start_forward_a2a(
         send_counts_sem: Any,
         local_sem: Any,
     ) -> None:
-        my_id = jnp.uint32(jax.lax.axis_index(axis_name))
+        my_id = tp_meta_ref[0, 0].astype(jnp.uint32)
         recv_state_ref.total_count_send[0] = 0
         pltpu.async_copy(zero_recv_offsets_ref, recv_offsets_ref, local_sem)
 
@@ -521,7 +524,7 @@ def _start_forward_a2a(
     ):
         res = _call_kernel(
             kernel,
-            args=(x, expert_choices),
+            args=(x, expert_choices, tp_meta),
             any_args=(jnp.zeros(num_experts, dtype=jnp.uint32),),
             inout=(recv_state,),
             output=output,
@@ -603,6 +606,7 @@ def _send_merged(
     received_sources: ReceivedDataSources,
     packed: jax.Array,
     x: jax.Array,
+    tp_meta: jax.Array,
     *,
     groups_per_device: int,
     axis_name: str,
@@ -612,11 +616,12 @@ def _send_merged(
 
     def kernel(
         received_ref: ReceivedDataSources,
+        tp_meta_ref: Any,
         recv_state_ref: ReceiveState,
         packed_ref: Any,
         x_ref: Any,
     ) -> None:
-        my_id = jax.lax.axis_index(axis_name)
+        my_id = tp_meta_ref[0, 0]
         offset = jnp.int32(0)
         for j in range(groups_per_device):
             num_sources = received_ref.num_source_devices[j].astype(jnp.int32)
@@ -651,7 +656,7 @@ def _send_merged(
     ):
         res = _call_kernel(
             kernel,
-            args=(received_sources,),
+            args=(received_sources, tp_meta),
             inout=(recv_state, packed, x),
             compiler_params=pltpu.CompilerParams(collective_id=_FORWARD_COLLECTIVE_ID),
             vmem_recv_trays=recv_trays_vmem,
@@ -765,7 +770,7 @@ def _exit_fold_combine_send(
     a2a_t: jax.Array,  # [K * Bps, ALIGN, D/ALIGN]
     weights: jax.Array,  # [Bps, K] f32
     norm_scale: jax.Array | None,  # [ALIGN, D/ALIGN] or None
-    tp_meta: jax.Array,  # [1, tp_size + 1] int32: [my_tp_slot, peer_0, ..., peer_{tp-1}]
+    tp_meta: jax.Array,  # [1, tp_size + 2] int32: [my_mesh_id, my_tp_slot, *peers]
     *,
     rows_per_group: int,
     tp_size: int,
@@ -783,74 +788,8 @@ def _exit_fold_combine_send(
         else jnp.ones((align, dpa), dtype=a2a_t.dtype)
     )
 
-    def kernel(
-        a2a_ref: Any,
-        weights_ref: Any,
-        scale_ref: Any,
-        tp_meta_ref: Any,
-        recv_state_ref: ReceiveState,
-        *,
-        rows_v: Any,
-        scale_v: Any,
-        out_v: Any,
-        local_sem: Any,
-        store_sem: Any,
-    ) -> None:
-        my_m = tp_meta_ref[0, 0]
-        pltpu.make_async_copy(src_ref=a2a_ref, dst_ref=rows_v, sem=local_sem).start()
-        if apply_norm:
-            pltpu.make_async_copy(
-                src_ref=scale_ref, dst_ref=scale_v, sem=local_sem
-            ).start()
-        pltpu.make_async_copy(src_ref=a2a_ref, dst_ref=rows_v, sem=local_sem).wait()
-        if apply_norm:
-            pltpu.make_async_copy(
-                src_ref=scale_ref, dst_ref=scale_v, sem=local_sem
-            ).wait()
-
-        inv_l = 1.0 / float(align * dpa)
-        for j in range(bps):
-            acc = jnp.zeros((align, dpa), jnp.float32)
-            for i in range(k):
-                w_ji = weights_ref[j, i]
-                acc = acc + w_ji * rows_v[i * bps + j].astype(jnp.float32)
-            r16 = acc.astype(a2a_ref.dtype)
-            if apply_norm:
-                # Match vLLM TPU RMSNorm (ir_ops.py): FP32 variance + weight multiply.
-                xf = r16.astype(jnp.float32)
-                var = jnp.sum(xf * xf) * inv_l
-                out_v[j] = (
-                    xf
-                    * jax.lax.rsqrt(var + epsilon)
-                    * scale_v[...].astype(jnp.float32)
-                ).astype(a2a_ref.dtype)
-            else:
-                out_v[j] = r16
-
-        pltpu.make_async_copy(
-            src_ref=out_v, dst_ref=recv_state_ref.exit_send, sem=store_sem
-        ).start()
-        pltpu.make_async_copy(
-            src_ref=out_v, dst_ref=recv_state_ref.exit_send, sem=store_sem
-        ).wait()
-
-        for j in range(bps):
-            s = my_m * bps + j
-
-            @pl.when(s < rows_per_group)
-            def _(j: int = j, s: Any = s) -> None:
-                for p in range(tp_size):
-                    peer_d = tp_meta_ref[0, 1 + p]
-                    pltpu.make_async_remote_copy(
-                        src_ref=recv_state_ref.exit_send.at[j],
-                        dst_ref=recv_state_ref.exit_recv.at[s],
-                        send_sem=recv_state_ref.exit_send_sem,
-                        recv_sem=recv_state_ref.exit_recv_sem,
-                        device_id={axis_name: peer_d},
-                    ).start()
-
-    # Pass weights as SMEM (tiny [bps, k] f32) by tagging via a direct pallas_call
-    # or bitcast to uint32 in SMEM so _block_spec_from_array places it in SMEM cleanly.
+    # Bitcast tiny [bps, k] f32 weights to uint32 so _block_spec_from_array
+    # places them in SMEM cleanly.
     weights_u32 = jax.lax.bitcast_convert_type(weights.astype(jnp.float32), jnp.uint32)
 
     def kernel_u32(
@@ -866,7 +805,7 @@ def _exit_fold_combine_send(
         local_sem: Any,
         store_sem: Any,
     ) -> None:
-        my_m = tp_meta_ref[0, 0]
+        my_m = tp_meta_ref[0, 1]
         pltpu.make_async_copy(src_ref=a2a_ref, dst_ref=rows_v, sem=local_sem).start()
         if apply_norm:
             pltpu.make_async_copy(
@@ -909,7 +848,7 @@ def _exit_fold_combine_send(
             @pl.when(s < rows_per_group)
             def _(j: int = j, s: Any = s) -> None:
                 for p in range(tp_size):
-                    peer_d = tp_meta_ref[0, 1 + p]
+                    peer_d = tp_meta_ref[0, 2 + p]
                     pltpu.make_async_remote_copy(
                         src_ref=recv_state_ref.exit_send.at[j],
                         dst_ref=recv_state_ref.exit_recv.at[s],
@@ -918,7 +857,6 @@ def _exit_fold_combine_send(
                         device_id={axis_name: peer_d},
                     ).start()
 
-    del kernel
     with xla_metadata.set_xla_metadata(
         async_type="collective-start",
         latency_metadata="300000",
@@ -957,7 +895,7 @@ def _exit_fold_finish(
         *,
         out_sem: Any,
     ) -> None:
-        my_m = tp_meta_ref[0, 0]
+        my_m = tp_meta_ref[0, 1]
         # (0) Wait for all rows_per_group combined+normed rows to land.
         pltpu.make_async_copy(
             src_ref=recv_state_ref.exit_recv.at[pl.ds(0, rows_per_group)],
@@ -1081,7 +1019,7 @@ def make_kiloblox_ep_moe_local_fn(
         w1_scale_l: jax.Array,
         w2_scale_l: jax.Array,
         norm_scale: jax.Array,  # [hidden] (ignored when apply_norm=False)
-        tp_meta: jax.Array,  # [1, tp_size + 1] int32
+        tp_meta: jax.Array,  # [1, tp_size + 2] int32: [my_mesh_id, my_tp_slot, *peers]
     ) -> jax.Array:
         rows_per_group, hidden = x_dp.shape
         assert hidden % _ALIGNMENT == 0, f"hidden={hidden} must be divisible by 8"
@@ -1114,7 +1052,7 @@ def make_kiloblox_ep_moe_local_fn(
         recv_trays_vmem = allow_recv_trays_vmem and tray_bytes <= _MAX_VMEM_TRAYS_BYTES
 
         # Slice this TP shard's own [bps, ...] slots locally (zero collectives).
-        my_tp_slot = tp_meta[0, 0]
+        my_tp_slot = tp_meta[0, 1]
         if padded_rows > rows_per_group:
             pad_n = padded_rows - rows_per_group
             x_pad = jnp.pad(x_dp, ((0, pad_n), (0, 0)))
@@ -1174,6 +1112,7 @@ def make_kiloblox_ep_moe_local_fn(
             xb,
             raveled_choices,
             recv_state,
+            tp_meta,
             bps=bps,
             groups_per_device=e_local,
             axis_name=axis_name,
@@ -1219,6 +1158,7 @@ def make_kiloblox_ep_moe_local_fn(
             received_sources,
             packed,
             xb,
+            tp_meta,
             groups_per_device=e_local,
             axis_name=axis_name,
             recv_trays_vmem=recv_trays_vmem,
@@ -1319,7 +1259,7 @@ def prebuild_kiloblox_ep_moe(
         return None
     tp_size = len(my_group)
     my_tp_slot = my_group.index(mesh_idx)
-    tp_meta_vals = (my_tp_slot, *my_group)
+    tp_meta_vals = (mesh_idx, my_tp_slot, *my_group)
     tp_meta_buf = _get_tp_meta_buffer(layer.w13_weight.device, tp_meta_vals)
 
     order = ep_rank_order()
