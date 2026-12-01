@@ -471,7 +471,7 @@ class KimiMoE(nn.Module):
                 )
             else:
                 ids, weights = token_padding.zero_routing_weights_for_padding(
-                    ids.to(torch.int32), weights, is_local_tensor=False
+                    ids.to(torch.int32), weights, is_local_tensor=True
                 )
             norm_w = (
                 self.routed_expert_norm.weight
@@ -577,7 +577,7 @@ class KimiMoE(nn.Module):
                     ids, weights = token_padding.zero_routing_weights_for_padding(
                         ids.to(torch.int32),
                         weights,
-                        is_local_tensor=False,
+                        is_local_tensor=True,
                     )
                 norm_w = (
                     self.routed_expert_norm.weight
@@ -592,7 +592,7 @@ class KimiMoE(nn.Module):
                     ids, weights = token_padding.zero_routing_weights_for_padding(
                         ids.to(torch.int32),
                         weights,
-                        is_local_tensor=sequence_parallel,
+                        is_local_tensor=True,
                     )
                 if use_ragged_sp:
                     if moe_chunks > 1:
