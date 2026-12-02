@@ -1557,6 +1557,7 @@ def _resolve_multi_shapes_kv_geometry(
     kv_cache_config: KVCacheConfig,
 ) -> tuple[int, set[tuple[int, ...]], set[object], int]:
     from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
         MambaSpec,
         MLAAttentionSpec,
         SlidingWindowMLASpec,
@@ -1564,15 +1565,21 @@ def _resolve_multi_shapes_kv_geometry(
 
     groups = kv_cache_config.kv_cache_groups
     mamba_leaves: list[MambaSpec] = []
+    other_attn_leaves: list[AttentionSpec] = []
     for group in groups:
         for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec):
             if isinstance(leaf, MambaSpec):
                 mamba_leaves.append(leaf)
                 continue
-            assert isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec)), (
+            if isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec)):
+                continue
+            if isinstance(leaf, AttentionSpec) and leaf.is_draft:
+                other_attn_leaves.append(leaf)
+                continue
+            raise AssertionError(
                 "TPURaidenOffloadingConnector: an aliased KV "
-                "layout has only MLA-family (or hybrid Mamba+MLA) layers; got "
-                f"{type(leaf).__name__}"
+                "layout has only MLA-family (or hybrid Mamba+MLA, plus "
+                f"optional draft attention) layers; got {type(leaf).__name__}"
             )
 
     mla_leaves = [
@@ -1586,7 +1593,8 @@ def _resolve_multi_shapes_kv_geometry(
     assert len(anchor_block_sizes) == 1
     block_size = anchor_block_sizes[0]
 
-    # One entry per full-attention MLA cache (plus hybrid Mamba state if present).
+    # One entry per full-attention MLA cache (plus hybrid Mamba state and any
+    # draft attention side caches if present).
     per_block_shapes: set[tuple[int, ...]] = set()
     kv_dtypes: set[object] = set()
     for leaf in mla_leaves:
@@ -1600,6 +1608,15 @@ def _resolve_multi_shapes_kv_geometry(
         )
         per_block_shapes.add((0, 1, mamba_leaf.page_size_bytes))
         kv_dtypes.update(mamba_leaf.dtypes)
+    for attn_leaf in other_attn_leaves:
+        assert attn_leaf.block_size == block_size, (
+            "TPURaidenOffloadingConnector: hybrid multi-shape draft attention "
+            f"block_size={attn_leaf.block_size} != MLA block_size={block_size}"
+        )
+        per_block_shapes.add(
+            (attn_leaf.block_size, attn_leaf.num_kv_heads, attn_leaf.head_size)
+        )
+        kv_dtypes.add(attn_leaf.dtype)
     return block_size, per_block_shapes, kv_dtypes, block_size
 
 
@@ -2493,7 +2510,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         for group_config in config.groups:
             group = kv_cache_config.kv_cache_groups[group_config.group_id]
             if isinstance(group.kv_cache_spec, AttentionSpec):
-                expected_cp_scale = parallel.pcp_size * parallel.dcp_size
+                expected_cp_scale = (
+                    parallel.pcp_size * parallel.dcp_size
+                    if group.kv_cache_spec.dcp_sharded
+                    else 1
+                )
                 assert group_config.tokens_per_block == (
                     group.kv_cache_spec.block_size * expected_cp_scale
                 ), (

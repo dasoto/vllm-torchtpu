@@ -2790,6 +2790,18 @@ def test_kimi_k31_config_accepts_dspark() -> None:
     )
 
 
+def test_kimi_k31_config_accepts_qwen3_dspark_with_dcp() -> None:
+    qwen3_dspark = SimpleNamespace(
+        method="dspark",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Qwen3DSparkModel"])
+        ),
+    )
+    _TPUKimiK31Config.verify_and_update_config(
+        _k31_vllm_config(speculative_config=qwen3_dspark, dcp=16)
+    )
+
+
 def test_kimi_k31_config_rejects_sp_prefill(monkeypatch) -> None:
     monkeypatch.setattr(envs, "TPU_K3_SP_PREFILL", True)
     with pytest.raises(NotImplementedError, match="TPU_K3_SP_PREFILL"):

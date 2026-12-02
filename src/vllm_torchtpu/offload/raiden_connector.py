@@ -220,17 +220,21 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
 
+        self._swa_non_cow_group_ids: frozenset[int] = frozenset()
+
         # Upstream OffloadingConnectorScheduler disables supports_partial_tail
         # whenever decode_context_parallel_size > 1 because CPU canonical-layout
         # workers de-interleave token positions across DCP shards. In contrast,
         # TPURaidenOffloadingConnector transfers opaque whole physical KV blocks
         # rank-for-rank across all DCP workers (get_required_kvcache_layout -> None),
-        # so DCP-sharded full-attention blocks plus Mamba CoW boundary blocks at
-        # hash-aligned interior positions preserve exact per-rank KV layout.
+        # so DCP-sharded full-attention blocks plus Mamba CoW boundary blocks (and
+        # optional local non-DCP SWA draft groups whose block size equals
+        # tokens_per_hash) at hash-aligned interior positions preserve exact
+        # per-rank KV layout.
         non_cow_block_sizes = {
             c.tokens_per_block
             for c in self.config.kv_group_configs
-            if not c.requires_cow_source
+            if not c.requires_cow_source and c.sliding_window_size_in_chunks is None
         }
         non_cow_block_size = (
             next(iter(non_cow_block_sizes)) if len(non_cow_block_sizes) == 1 else 0
@@ -251,11 +255,22 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     c.requires_cow_source
                     and non_cow_block_size % c.tokens_per_block == 0
                 )
+                or (
+                    not c.requires_cow_source
+                    and c.tokens_per_block == self.config.tokens_per_hash
+                    and non_cow_block_size % c.tokens_per_block == 0
+                )
                 for c in self.config.kv_group_configs
             )
         ):
             from vllm.v1.core.kv_cache_coordinator import eagle_proof_margin
 
+            self._swa_non_cow_group_ids = frozenset(
+                c.group_idx
+                for c in self.config.kv_group_configs
+                if not c.requires_cow_source
+                and c.sliding_window_size_in_chunks is not None
+            )
             self.config = self.config._replace(supports_partial_tail=True)
             self._partial_tail_block_size = non_cow_block_size
             alignment = kv_cache_config.cache_hit_alignment_tokens
@@ -384,6 +399,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 return None
             return hit
 
+        swa_pairs = [
+            (group_config, group_state)
+            for group_config, group_state in zip(
+                self.config.kv_group_configs, req_status.group_states
+            )
+            if group_config.group_idx in self._swa_non_cow_group_ids
+        ]
+
         for boundary in range(search_hi, best_boundary, -tokens_per_hash):
             if boundary % block_size == 0:
                 continue
@@ -394,6 +417,35 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 fa_chunk_pending.get(c, False)
                 for c in range(start_chunk, needed_fa_end)
             )
+            swa_miss = False
+            swa_window_chunks: list[tuple[object, object, int, int]] = []
+            for gc, gs in swa_pairs:
+                swa_end = boundary // gc.tokens_per_chunk
+                win = gc.load_window_size_in_chunks(boundary) or 1
+                swa_start = max(
+                    local_tokens // gc.tokens_per_chunk,
+                    swa_end - win,
+                )
+                # Chunk `swa_end - 1` is checked by `_lookup_partial_tail` via
+                # the boundary key; verify preceding window chunks here.
+                prec_end = max(swa_start, swa_end - 1)
+                if prec_end > len(gs.offload_keys):
+                    swa_miss = True
+                    break
+                for c in range(swa_start, prec_end):
+                    key = gs.offload_keys[c]
+                    res = self.manager.lookup(key, req_status.req_context)
+                    if res is LookupResult.MISS:
+                        swa_miss = True
+                        break
+                    bridge_pending |= (res is not LookupResult.HIT) or (
+                        key in chunks_being_loaded
+                    )
+                if swa_miss:
+                    break
+                swa_window_chunks.append((gc, gs, swa_start, prec_end))
+            if swa_miss:
+                continue
             if chunks_being_loaded and not bridge_pending:
                 for gc in self.config.kv_group_configs:
                     kt = self._partial_tail_key_tokens(gc, boundary)
@@ -410,6 +462,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 for gc, gs in fa_pairs:
                     rec_from = max(start_chunk, gs.lookup_hit_end_chunk_idx)
                     for c in range(rec_from, needed_fa_end):
+                        self._events_tracker.record_lookup(
+                            req_status.req, gc, c, gs.offload_keys[c]
+                        )
+                for gc, gs, swa_start, prec_end in swa_window_chunks:
+                    for c in range(swa_start, prec_end):
                         self._events_tracker.record_lookup(
                             req_status.req, gc, c, gs.offload_keys[c]
                         )
@@ -538,7 +595,150 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                         block_state, boundary_state_offloads=filtered
                     ),
                 )
-        return super()._build_partial_tail_store_jobs(scheduler_output)
+        if not self._swa_non_cow_group_ids:
+            return super()._build_partial_tail_store_jobs(scheduler_output)
+
+        # With non-CoW SWA draft groups (`tokens_per_block == tokens_per_hash`),
+        # upstream `_build_partial_tail_store_jobs` indexes every non-CoW group
+        # at `boundary // _partial_tail_block_size`, which is wrong for the SWA
+        # group (`boundary // group.tokens_per_block - 1`). Handle per-group
+        # block indexing directly here while keeping aligned boundary stores
+        # delegated to upstream.
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+            TransferJob,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+            _ConnectorMetricName,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+            TransferJobStatus,
+        )
+
+        block_state = scheduler_output.kv_connector_block_state
+        handoffs = block_state.boundary_state_offloads if block_state else None
+        if not handoffs:
+            return {}
+        store_jobs = self._build_aligned_boundary_store_jobs(handoffs)
+        if not self.config.supports_partial_tail:
+            return store_jobs
+
+        for req_id, entries in handoffs.items():
+            partial_entries = [
+                e for e in entries if e[2] % self._partial_tail_block_size != 0
+            ]
+            if not partial_entries:
+                continue
+            req_status = self._req_status.get(req_id)
+            assert req_status is not None
+            if self._max_eagle_proof_margin and not req_status.loaded_from_offload:
+                continue
+            boundaries = {boundary for _, _, boundary in partial_entries}
+            assert len(boundaries) == 1
+            boundary = boundaries.pop()
+            req = req_status.req
+            group_states = {
+                group.group_idx: state
+                for group, state in zip(
+                    self.config.kv_group_configs, req_status.group_states
+                )
+            }
+            max_boundary = min(
+                req.num_prompt_tokens,
+                req_status.max_offload_tokens or req.num_prompt_tokens,
+            )
+            assert boundary > 0
+            assert boundary % self.config.tokens_per_hash == 0
+            assert boundary <= max_boundary
+
+            if self._max_eagle_proof_margin:
+                prompt_tokens_after_step = min(
+                    req.num_computed_tokens
+                    + scheduler_output.num_scheduled_tokens.get(req_id, 0),
+                    req.num_prompt_tokens,
+                )
+                if boundary + self._max_eagle_proof_margin > prompt_tokens_after_step:
+                    continue
+
+            cow_blocks = {group_idx: block_id for group_idx, block_id, _ in partial_entries}
+            assert self._cow_source_groups.issubset(cow_blocks)
+
+            fa_block_idx = boundary // self._partial_tail_block_size
+            per_group_entries: list[tuple[int, object, int, int, OffloadKey, int]] = []
+            missing_fa = False
+            for pos, group in enumerate(self.config.kv_group_configs):
+                tokens = self._partial_tail_key_tokens(group, boundary)
+                key = self._make_boundary_key(
+                    req, group.group_idx, tokens, req_status.req_context
+                )
+                if group.group_idx in self._cow_source_groups:
+                    b_idx = fa_block_idx
+                    b_id = cow_blocks[group.group_idx]
+                elif group.group_idx in self._swa_non_cow_group_ids:
+                    b_idx = boundary // group.tokens_per_block - 1
+                    g_bids = group_states[group.group_idx].block_ids
+                    if b_idx < 0 or b_idx >= len(g_bids) or g_bids[b_idx] == 0:
+                        # Already slid out of the SWA window (regular chunk
+                        # offload already stored this block when completed).
+                        continue
+                    b_id = g_bids[b_idx]
+                else:
+                    g_bids = group_states[group.group_idx].block_ids
+                    if fa_block_idx >= len(g_bids):
+                        missing_fa = True
+                        break
+                    b_idx = fa_block_idx
+                    b_id = g_bids[b_idx]
+                assert b_id != 0
+                per_group_entries.append((pos, group, tokens, b_idx, key, b_id))
+            if missing_fa or not per_group_entries:
+                continue
+
+            keys = [entry[4] for entry in per_group_entries]
+            store_output = self.manager.prepare_store(keys, req_status.req_context)
+            if store_output is None:
+                self._connector_stats.increase_counter(
+                    _ConnectorMetricName.ALLOCATION_FAILURE
+                )
+                continue
+            if not store_output.keys_to_store:
+                continue
+
+            for _, group, tokens, _, key, _ in per_group_entries:
+                if key in store_output.keys_to_store:
+                    self._events_tracker.record_partial_store(req, group, tokens, key)
+
+            entry_by_key = {entry[4]: entry for entry in per_group_entries}
+            group_sizes = [0] * len(self.config.kv_group_configs)
+            block_indices = [0] * len(self.config.kv_group_configs)
+            source_blocks: list[int] = []
+            for key in store_output.keys_to_store:
+                pos, _, _, b_idx, _, b_id = entry_by_key[key]
+                group_sizes[pos] = 1
+                block_indices[pos] = b_idx
+                source_blocks.append(b_id)
+
+            job_id = self._generate_job_id()
+            req_status.transfer_jobs.add(job_id)
+            for block_id in source_blocks:
+                self._block_id_to_pending_jobs.setdefault(block_id, set()).add(job_id)
+            self._jobs[job_id] = TransferJobStatus(
+                req_id=req_id,
+                pending_count=self.config.num_workers,
+                keys=set(store_output.keys_to_store),
+                is_store=True,
+                fenced_block_ids=source_blocks,
+            )
+            store_jobs[job_id] = TransferJob(
+                req_id=req_id,
+                src_spec=GPULoadStoreSpec(
+                    source_blocks,
+                    group_sizes=group_sizes,
+                    block_indices=block_indices,
+                ),
+                dst_spec=store_output.dst_spec,
+                sync=False,
+            )
+        return store_jobs
 
     def get_num_new_matched_tokens(
         self,

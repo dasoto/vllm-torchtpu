@@ -1409,9 +1409,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
             )
             return
 
+        # Sliding-window layers (including SWA draft layers like Qwen3DSpark)
+        # are never DCP-sharded (vLLM SlidingWindowSpec asserts dcp_sharded=False
+        # under DCP > 1), so keep them on the local RPA kernel with dcp=1.
         dcp_configured = (
             parallel_config is not None
             and getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+            and self.sliding_window is None
         )
         if dcp_configured:
             # These backends allocate NHD even when the global layout is HND.

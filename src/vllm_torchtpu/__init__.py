@@ -1049,10 +1049,11 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
             )
         if isinstance(spec, AttentionSpec):
             # Attention KV cache is partitioned along the 1D Context Parallel (CP)
-            # axis during prefill (PCP) or decode (DCP). Because PCP and DCP share
-            # the same physical axis (rather than forming a 2D grid), the effective
-            # sharding factor is max(pcp, dcp).
-            cp_world_size = max(pcp, dcp)
+            # axis during prefill (PCP) or decode (DCP), unless the layer opts
+            # out (dcp_sharded=False, e.g. replicated SWA draft layers). Because
+            # PCP and DCP share the same physical axis (rather than forming a 2D
+            # grid), the effective sharding factor is max(pcp, dcp).
+            cp_world_size = max(pcp, dcp) if spec.dcp_sharded else 1
             return replace(spec, block_size=spec.block_size * cp_world_size)
         if isinstance(spec, MambaSpec):
             # Mamba/GDN recurrent state has a fixed per-sequence footprint that

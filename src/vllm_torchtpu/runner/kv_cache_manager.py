@@ -193,20 +193,21 @@ def folded_mla_page_size_bytes(
     folded_indexer_caches: dict[str, VllmTPUIndexerCache],
     block_size: int,
     kv_cache_dtype: torch.dtype,
+    extra_side_bytes: int = 0,
 ) -> int:
     """Scheduler page of every MLA layer when the pool is born sparse.
 
-    Each region's pool page is the sparse NoPE latents. Everything the MLA
-    layers keep outside the pool (a folded layer's RoPE and indexer K rows, a
-    dense draft layer's whole cache) is spread evenly over one region per MLA
-    layer, so `num_blocks` budgets the arrays that actually exist. That count
-    is a lower bound on the regions while the MLA layers form one KV cache
-    group, which `_folded_dsa_pool_page` checks.
+    Each region's pool page is the sparse NoPE latents. Everything kept outside
+    the pool (a folded layer's RoPE and indexer K rows, a dense draft layer's
+    whole cache, or a non-MLA GQA/SWA draft stack's side caches) is spread
+    evenly over one region per MLA layer, so `num_blocks` budgets the arrays
+    that actually exist. That count is a lower bound on the regions while the
+    MLA layers form one KV cache group, which `_folded_dsa_pool_page` checks.
     """
     pool_page = PallasSparseMLAPoolBackend.get_kv_cache_page_size_bytes(
         block_size, 1, next(iter(mla_layers.values())).head_size, kv_cache_dtype
     )
-    side_bytes = 0
+    side_bytes = extra_side_bytes
     for name, layer in mla_layers.items():
         k_cache = folded_indexer_caches.get(name)
         if k_cache is not None:
@@ -373,6 +374,26 @@ class KVCacheManager:
         folded_indexer_names = {
             k_cache.prefix for k_cache in folded_indexer_caches.values()
         }
+        folded_extra_side_bytes = 0
+        if folded_indexer_caches:
+            for layer in layers.values():
+                if (
+                    isinstance(layer, Attention)
+                    and layer.attn_type == AttentionType.DECODER
+                    and layer.kv_sharing_target_layer_name is None
+                ):
+                    layer_backend = cast(
+                        "type[_TpuKVCacheBackend]",
+                        layer.get_attn_backend() or PallasAttentionBackend,
+                    )
+                    folded_extra_side_bytes += (
+                        layer_backend.get_kv_cache_page_size_bytes(
+                            block_size,
+                            layer.num_kv_heads,
+                            layer.head_size,
+                            self.runner.kv_cache_dtype,
+                        )
+                    )
         folded_mla_page = (
             folded_mla_page_size_bytes(
                 {
@@ -383,6 +404,7 @@ class KVCacheManager:
                 folded_indexer_caches,
                 block_size,
                 self.runner.kv_cache_dtype,
+                extra_side_bytes=folded_extra_side_bytes,
             )
             if folded_indexer_caches
             else None
@@ -459,10 +481,17 @@ class KVCacheManager:
                         )
                     # The layout can pad a page past what its shape and dtype
                     # imply, with no other signal that it did. Take the backend
-                    # off this layer so it always matches the dimensions below.
-                    assert backend_cls is not None
+                    # off this layer so it always matches the dimensions below
+                    # (a GQA/SWA draft on an MLA target uses PallasAttentionBackend,
+                    # not the target's PallasMLAttentionBackend).
+                    layer_backend = cast(
+                        "type[_TpuKVCacheBackend]",
+                        attn_module.get_attn_backend()
+                        or backend_cls
+                        or PallasAttentionBackend,
+                    )
                     _warn_if_kv_cache_is_padded(
-                        cast("type[_TpuKVCacheBackend]", backend_cls),
+                        layer_backend,
                         block_size,
                         attn_module.num_kv_heads,
                         attn_module.head_size,
@@ -471,9 +500,7 @@ class KVCacheManager:
                     page_size_padded = (
                         self.runner._hybrid_uniform_page_size_bytes
                         if self.runner._hybrid_uniform_page_size_bytes is not None
-                        else cast(
-                            "type[_TpuKVCacheBackend]", backend_cls
-                        ).get_kv_cache_page_size_bytes(
+                        else layer_backend.get_kv_cache_page_size_bytes(
                             block_size,
                             attn_module.num_kv_heads,
                             attn_module.head_size,
@@ -488,6 +515,10 @@ class KVCacheManager:
                             dtype=self.runner.kv_cache_dtype,
                             page_size_padded=page_size_padded,
                             sliding_window=attn_module.sliding_window,
+                            dcp_sharded=(
+                                self.runner.parallel_config.decode_context_parallel_size
+                                == 1
+                            ),
                         )
                     else:
                         kv_cache_spec[layer_name] = FullAttentionSpec(
@@ -1504,7 +1535,10 @@ class KVCacheManager:
             )
         if pool_page is not None:
             self._bind_folded_dsa_caches(
-                kv_caches, kv_cache_config, folded_indexer_caches
+                kv_caches,
+                kv_cache_config,
+                folded_indexer_caches,
+                kernel_block_size_by_gid=kernel_block_size_by_gid,
             )
 
         for layer_name, target_layer_name in self.runner.shared_kv_cache_layers.items():
@@ -1619,9 +1653,12 @@ class KVCacheManager:
         kv_caches: dict[str, LayerKVCache],
         kv_cache_config: KVCacheConfig,
         folded_indexer_caches: dict[str, VllmTPUIndexerCache],
+        kernel_block_size_by_gid: dict[int, int] | None = None,
     ) -> None:
         """Give each folded sparse MLA layer its (pool, rope) pair and its
-        indexer cache its own array, all over the same pages."""
+        indexer cache its own array, all over the same pages. Also allocate
+        native side arrays for non-MLA attention groups (e.g. GQA/SWA draft
+        layers) whose tensor geometry differs from the uint32 sparse-MLA pool."""
         block_size = self.runner.cache_config.block_size
         num_pages = kv_cache_config.num_blocks
         forward_context = (
@@ -1662,30 +1699,66 @@ class KVCacheManager:
             # The indexer reads its block tables from the MLA layer's group.
             k_cache.metadata_layer_name = layer_name
             side_caches += [rope, indexer]
-        for group in kv_cache_config.kv_cache_groups:
-            if not folded_indexer_caches.keys() & set(group.layer_names):
-                continue
-            for layer_name in group.layer_names:
-                if layer_name in folded_indexer_caches:
-                    continue
-                if self.runner.parallel_config.decode_context_parallel_size > 1:
-                    raise NotImplementedError(
-                        f"Dense MLA layer {layer_name} has no DCP kernel path."
+        for gid, group in enumerate(kv_cache_config.kv_cache_groups):
+            spec = group.kv_cache_spec
+            if folded_indexer_caches.keys() & set(group.layer_names):
+                for layer_name in group.layer_names:
+                    if layer_name in folded_indexer_caches:
+                        continue
+                    if self.runner.parallel_config.decode_context_parallel_size > 1:
+                        raise NotImplementedError(
+                            f"Dense MLA layer {layer_name} has no DCP kernel path."
+                        )
+                    # A dense draft layer's records are wider than a pool page.
+                    dense = torch.empty(
+                        PallasMLAttentionBackend.get_kv_cache_shape(
+                            num_pages,
+                            block_size,
+                            1,
+                            cast(AttentionSpec, spec).head_size,
+                            self.runner.kv_cache_dtype,
+                        ),
+                        dtype=self.runner.kv_cache_dtype,
+                        device=self.runner.device,
                     )
-                # A dense draft layer's records are wider than a pool page.
-                dense = torch.empty(
-                    PallasMLAttentionBackend.get_kv_cache_shape(
-                        num_pages,
-                        block_size,
-                        1,
-                        cast(AttentionSpec, group.kv_cache_spec).head_size,
-                        self.runner.kv_cache_dtype,
-                    ),
-                    dtype=self.runner.kv_cache_dtype,
-                    device=self.runner.device,
+                    kv_caches[layer_name] = dense
+                    side_caches.append(dense)
+            elif isinstance(spec, AttentionSpec) and not isinstance(
+                spec, MLAAttentionSpec
+            ):
+                # Standard GQA/SWA group (e.g. Qwen3DSpark draft stack) on a
+                # sparse-MLA unified pool: allocate native 5D Pallas attention
+                # side caches so RPA kernels receive their native layout/dtype.
+                kbs = (
+                    kernel_block_size_by_gid.get(gid, spec.block_size)
+                    if kernel_block_size_by_gid is not None
+                    else spec.block_size
                 )
-                kv_caches[layer_name] = dense
-                side_caches.append(dense)
+                split = spec.block_size // kbs
+                for layer_name in group.layer_names:
+                    attn_module = forward_context.get(layer_name)
+                    layer_backend = cast(
+                        "type[_TpuKVCacheBackend]",
+                        (
+                            attn_module.get_attn_backend()
+                            if attn_module is not None
+                            else None
+                        )
+                        or PallasAttentionBackend,
+                    )
+                    native = torch.zeros(
+                        layer_backend.get_kv_cache_shape(
+                            num_pages * split,
+                            kbs,
+                            spec.num_kv_heads,
+                            spec.head_size,
+                            spec.dtype,
+                        ),
+                        dtype=spec.dtype,
+                        device=self.runner.device,
+                    )
+                    kv_caches[layer_name] = native
+                    side_caches.append(native)
         # Same reason as the pool flush below: donated buffers must be quiescent.
         synchronize_tensors(side_caches)
         self.runner.kv_cache_side_tensors = side_caches

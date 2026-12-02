@@ -44,6 +44,7 @@ from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
     SupportsEncoderCudaGraph,
+    SupportsKVCacheGrouping,
     SupportsMultiModal,
     SupportsQuant,
 )
@@ -385,8 +386,44 @@ class KimiModel(nn.Module):
         return hidden_states
 
 
-class KimiLinearForCausalLM(nn.Module, HasInnerState, IsHybrid):
+def _kimi_get_kv_cache_groups(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, object],
+):
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+    from vllm.v1.kv_cache_interface import (
+        KVCacheSpec,
+        MambaSpec,
+        MLAAttentionSpec,
+    )
+
+    specs = cast(dict[str, KVCacheSpec], kv_cache_spec)
+    draft_specs = {k: v for k, v in specs.items() if v.is_draft}
+    target_specs = {k: v for k, v in specs.items() if not v.is_draft}
+    has_target_mla = any(isinstance(v, MLAAttentionSpec) for v in target_specs.values())
+    has_target_mamba = any(isinstance(v, MambaSpec) for v in target_specs.values())
+    has_non_mla_draft = any(
+        not isinstance(v, MLAAttentionSpec) for v in draft_specs.values()
+    )
+    if not (draft_specs and has_target_mla and has_target_mamba and has_non_mla_draft):
+        return get_kv_cache_groups(vllm_config, specs)
+
+    # Group target MLA + Mamba layers independently so a small non-MLA draft
+    # stack (e.g. 5-layer Qwen3DSpark SWA) does not collapse group_size from 24
+    # to 5 and split the folded Sparse MLA layers across multiple groups.
+    target_groups = get_kv_cache_groups(vllm_config, target_specs)
+    draft_groups = get_kv_cache_groups(vllm_config, draft_specs)
+    return [*target_groups, *draft_groups]
+
+
+class KimiLinearForCausalLM(
+    nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGrouping
+):
     """Kimi text model for TPU."""
+
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config: VllmConfig, kv_cache_spec):
+        return _kimi_get_kv_cache_groups(vllm_config, kv_cache_spec)
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -619,10 +656,15 @@ class KimiK3ForConditionalGeneration(
     SupportsQuant,
     HasInnerState,
     IsHybrid,
+    SupportsKVCacheGrouping,
 ):
     """Kimi-K3 with upstream preprocessing and TPU model execution."""
 
     supports_encoder_tp_data = True
+
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config: VllmConfig, kv_cache_spec):
+        return _kimi_get_kv_cache_groups(vllm_config, kv_cache_spec)
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={

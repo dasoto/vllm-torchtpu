@@ -222,6 +222,20 @@ class DFlashProposer:
 
         self._load_draft_model()
 
+        # DummyModelLoader skips load_weights(); initialize fused KV buffers
+        # and ownership flags so dummy-weight probes work identically.
+        assert self.draft_model is not None
+        if not hasattr(self.draft_model, "has_own_embed_tokens"):
+            self.draft_model.has_own_embed_tokens = False
+        if not hasattr(self.draft_model, "has_own_lm_head"):
+            self.draft_model.has_own_lm_head = False
+        if (
+            hasattr(self.draft_model, "model")
+            and hasattr(self.draft_model.model, "_build_fused_kv_buffers")
+            and not hasattr(self.draft_model.model, "_fused_kv_weight")
+        ):
+            self.draft_model.model._build_fused_kv_buffers()
+
         all_attn_layers = get_layers_from_vllm_config(
             self.vllm_config, AttentionLayerBase
         )
@@ -707,6 +721,38 @@ class DFlashProposer:
 
         return draft_tokens_list
 
+    def _draft_kv_num_blocks(self, *, use_max_model_len: bool) -> int:
+        """Block-table width of the draft layers' KV cache group.
+
+        In hybrid/DCP deployments the draft group's block table width can
+        differ from group 0 (e.g. Mamba group 0 includes extra spec checkpoint
+        blocks, or target MLA is DCP-sharded while draft SWA is local).
+        """
+        runner = self.runner
+        if self._draft_attn_layer_names and runner.attn_groups:
+            for group_list in runner.attn_groups:
+                for group in group_list:
+                    if self._draft_attn_layer_names.intersection(group.layer_names):
+                        gid = group.kv_cache_group_id
+                        block_table_obj = runner.input_batch.block_table[gid]
+                        if use_max_model_len:
+                            return block_table_obj.max_num_blocks_per_req
+                        if runner.most_model_len is not None:
+                            from vllm_torchtpu.layers.core.attention_metadata import (
+                                attention_block_table_width,
+                            )
+
+                            return attention_block_table_width(
+                                block_table_obj,
+                                group.kv_cache_spec,
+                                self.vllm_config,
+                                runner.most_model_len,
+                            )
+        if use_max_model_len:
+            return runner.max_num_blocks_per_req
+        assert runner.num_blocks_per_most_len_req is not None
+        return runner.num_blocks_per_most_len_req
+
     @torch.no_grad()
     def precompile(self) -> None:
         """Warm up the DFlash draft model across all padding buckets.
@@ -722,6 +768,12 @@ class DFlashProposer:
         # XLA mid-serving.
         draft_buckets = set(self.draft_forward_buckets())
         target_buckets = set(runner.num_tokens_paddings)
+        draft_max_blocks = self._draft_kv_num_blocks(use_max_model_len=True)
+        draft_most_blocks = (
+            self._draft_kv_num_blocks(use_max_model_len=False)
+            if runner.most_model_len is not None
+            else None
+        )
 
         with runner._precompile_timed("drafter first pass"):
             for num_tokens in self._draft_token_paddings():
@@ -732,16 +784,16 @@ class DFlashProposer:
                     self._dummy_precompute_and_update_kv_cache(
                         num_tokens=num_tokens,
                         num_reqs=runner.num_reqs_max_model_len,
-                        num_blocks=runner.max_num_blocks_per_req,
+                        num_blocks=draft_max_blocks,
                         sync=True,
                     )
                     if runner.most_model_len is not None:
                         assert runner.num_reqs_most_model_len is not None
-                        assert runner.num_blocks_per_most_len_req is not None
+                        assert draft_most_blocks is not None
                         self._dummy_precompute_and_update_kv_cache(
                             num_tokens=num_tokens,
                             num_reqs=runner.num_reqs_most_model_len,
-                            num_blocks=runner.num_blocks_per_most_len_req,
+                            num_blocks=draft_most_blocks,
                             sync=True,
                         )
 
@@ -937,7 +989,7 @@ class DFlashProposer:
         self._dummy_precompute_and_update_kv_cache(
             num_tokens=bucket,
             num_reqs=runner.num_reqs_max_model_len,
-            num_blocks=runner.max_num_blocks_per_req,
+            num_blocks=self._draft_kv_num_blocks(use_max_model_len=True),
             sync=False,
         )
 

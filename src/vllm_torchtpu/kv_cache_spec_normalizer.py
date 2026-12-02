@@ -142,7 +142,14 @@ def _normalize_one_spec(
         backend = PallasMLAttentionBackend
     else:
         assert attention_backend is not None
-        backend = attention_backend
+        # Target MLA models (e.g. Kimi K3.1) resolve the first non-SSM backend
+        # to PallasMLAttentionBackend, while a GQA/SWA draft stack uses
+        # PallasAttentionBackend.
+        backend = (
+            PallasAttentionBackend
+            if issubclass(attention_backend, PallasMLAttentionBackend)
+            else attention_backend
+        )
     page_size = backend.get_kv_cache_page_size_bytes(
         spec.block_size,
         spec.num_kv_heads,

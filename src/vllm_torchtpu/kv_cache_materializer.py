@@ -168,6 +168,7 @@ def _pool_attention_geometry(
     )
     if not has_mamba:
         return None
+    fallback: tuple[AttentionSpec, Any, int] | None = None
     for group_list in attn_groups:
         for group in group_list:
             spec = group.kv_cache_spec
@@ -177,8 +178,12 @@ def _pool_attention_geometry(
                 kernel_block_size = kernel_block_size_by_gid.get(
                     group.kv_cache_group_id, spec.block_size
                 )
-                return spec, group.backend, kernel_block_size
-    return None
+                entry = (spec, group.backend, kernel_block_size)
+                if not spec.is_draft:
+                    return entry
+                if fallback is None:
+                    fallback = entry
+    return fallback
 
 
 def layer_to_pool_index(kv_cache_config: KVCacheConfig) -> dict[str, int]:

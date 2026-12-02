@@ -475,9 +475,10 @@ def _resolve_target_layer_ids(hf_dict: dict) -> list[int] | None:
     ``eagle_aux_hidden_state_layer_ids`` stores aux ids (target + 1);
     ``dspark_target_layer_ids`` / ``target_layer_ids`` store target ids.
     """
-    aux_ids = hf_dict.get("eagle_aux_hidden_state_layer_ids")
-    if aux_ids:
-        return [idx - 1 for idx in aux_ids]
+    for aux_key in ("eagle_aux_hidden_state_layer_ids", "aux_hidden_state_layer_ids"):
+        aux_ids = hf_dict.get(aux_key)
+        if aux_ids:
+            return [idx - 1 for idx in aux_ids]
     for key in ("dspark_target_layer_ids", "target_layer_ids"):
         ids = hf_dict.get(key)
         if ids:

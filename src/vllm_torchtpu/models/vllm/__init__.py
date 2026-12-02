@@ -62,13 +62,18 @@ class _TPUKimiK31Config(_TPUKimiK3Config):
             raise NotImplementedError(
                 "Kimi K3.1 speculative decoding on TPU supports only DSpark."
             )
+        draft_model_config = getattr(speculative_config, "draft_model_config", None)
+        draft_hf_config = getattr(draft_model_config, "hf_config", None)
+        draft_archs = getattr(draft_hf_config, "architectures", None) or []
         if (
             speculative_config is not None
             and vllm_config.parallel_config.decode_context_parallel_size > 1
+            and (not draft_archs or "K3DSparkModel" in draft_archs)
         ):
             raise NotImplementedError(
-                "The Kimi K3.1 DSpark draft runs dense MLA, which has no decode "
-                "context parallel path. Unset --decode-context-parallel-size."
+                "The Kimi K3.1 dense-MLA DSpark draft (K3DSparkModel) has no "
+                "decode context parallel path. Use a GQA/SWA DSpark draft "
+                "(e.g. Qwen3DSparkModel) or unset --decode-context-parallel-size."
             )
         if envs.TPU_K3_SP_PREFILL:
             raise NotImplementedError(
