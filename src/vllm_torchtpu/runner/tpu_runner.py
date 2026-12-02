@@ -8699,10 +8699,10 @@ class TPUModelRunner(GPUModelRunner):
                 # above never compile them.
                 P_mix = int(self.max_num_tokens) - R * (1 + K)
                 P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
+                mix_max_pos = min(self.max_model_len, P_mix + 1 + K)
                 mix_nblks = [
-                    min(
-                        cdiv(P_mix + 1 + K, int(g.kv_cache_spec.block_size)),
-                        cdiv(self.max_model_len, int(g.kv_cache_spec.block_size)),
+                    g.kv_cache_spec.max_num_blocks_per_req(
+                        self.vllm_config, mix_max_pos
                     )
                     for g in self.kv_cache_config.kv_cache_groups
                 ]

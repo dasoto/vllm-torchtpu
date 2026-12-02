@@ -735,8 +735,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     group_sizes=group_sizes,
                     block_indices=block_indices,
                 ),
-                dst_spec=store_output.dst_spec,
-                sync=False,
+                dst_spec=store_output.store_spec,
             )
         return store_jobs
 
