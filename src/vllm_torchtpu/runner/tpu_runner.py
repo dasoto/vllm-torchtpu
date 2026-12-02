@@ -4803,7 +4803,13 @@ class TPUModelRunner(GPUModelRunner):
                     aux_hidden_states=(
                         aux_hidden_states if aux_hidden_states is not None else []
                     ),
-                    hidden_states=hidden_states,
+                    # DFlash/DSpark only consume aux_hidden_states; skip pinning
+                    # the target final hidden_states (336 MiB at P=24576).
+                    hidden_states=(
+                        None
+                        if isinstance(self.drafter, DFlashProposer)
+                        else hidden_states
+                    ),
                     draft_lengths=(
                         spec_decode_metadata.draft_lengths
                         if spec_decode_metadata is not None
@@ -6010,6 +6016,16 @@ class TPUModelRunner(GPUModelRunner):
             # Context projections are deferred TPU graphs. A hardware-only
             # barrier does not materialize their writes before Raiden reads.
             synchronize_tensors()
+
+        # Release per-chunk draft input tensors (aux_hidden_states / hidden_states)
+        # immediately after drafting so large prefill buffers do not stay pinned
+        # across steps (e.g. 5x[24576, 7168] = 1.64 GiB on Kimi-K3.1-Pro).
+        for chunk in state.draft_chunks:
+            chunk.aux_hidden_states = []
+            chunk.hidden_states = None
+        state.draft_chunks.clear()
+        if self._is_async_drafter:
+            self._async_drafter.draft_chunks = None
 
         if copy_state is not None and self._fence_spec_kv_under_token_copy:
             # A Raiden producer registers a request's KV blocks ahead of its

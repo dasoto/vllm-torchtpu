@@ -598,6 +598,11 @@ class DFlashProposer:
             extra_chunks = max(0, self.runner._dp_step_num_chunks - len(chunks))
         for chunk in chunks:
             self._update_draft_kv_cache_from_target(chunk)
+            # Release large per-layer aux hidden states (e.g. 5x[24576, 7168]
+            # = 1.64 GiB) as soon as the context KV update is enqueued so they
+            # do not stay pinned through the draft forward or the next step.
+            chunk.aux_hidden_states = []
+            chunk.hidden_states = None
         for _ in range(extra_chunks):
             self._dp_dummy_kv_update()
         return extra_chunks
@@ -619,7 +624,10 @@ class DFlashProposer:
                 raise RuntimeError(
                     "PD context update requires target aux hidden states."
                 )
-        self._update_context_kv(chunks)
+        try:
+            self._update_context_kv(chunks)
+        finally:
+            self.draft_chunks = None
 
     @torch.no_grad()
     def propose(
@@ -653,6 +661,7 @@ class DFlashProposer:
         chunks = self.draft_chunks
         if not chunks:
             raise RuntimeError("DFlash propose called but no draft chunks captured.")
+        self.draft_chunks = None
 
         block_size = self.block_size
 
@@ -818,17 +827,35 @@ class DFlashProposer:
     ) -> tuple[list[torch.Tensor], AttentionMetadata]:
         """Cached `(aux hidden list, metadata)` for one KV-update shape;
         `(num_reqs, num_blocks)` is the target chunk's block-table geometry.
+
+        Large prefill buckets (`num_tokens > 512`) cache only the tiny
+        attention metadata and materialize zero buffers transiently so dummy
+        inputs do not pin multi-GiB all-zero buffers permanently in HBM.
         """
         key = (num_tokens, num_reqs, num_blocks)
         entry = self._dummy_kv_input_cache.get(key)
-        if entry is not None:
-            return entry
-
         runner = self.runner
-        # One [num_tokens, target_hidden] tensor per tagged target layer,
-        # matching what the runner hands the real update.
-        target_hidden = self.vllm_config.model_config.get_hidden_size()
         assert self.draft_model is not None
+        if entry is not None:
+            cached_hidden, dummy_attn_metadata = entry
+            if cached_hidden is not None:
+                return cached_hidden, dummy_attn_metadata
+            target_hidden = self.vllm_config.model_config.get_hidden_size()
+            dtype = self.draft_model.model.embed_tokens.weight.dtype
+            # Distinct tensors (not aliased) so Dynamo/AOTAutograd does not
+            # specialize an alias guard that misses on real aux_hidden_states.
+            dummy_hidden = [
+                torch.zeros(
+                    (num_tokens, target_hidden), dtype=dtype, device=runner.device
+                )
+                for _ in self._target_layer_ids
+            ]
+            return dummy_hidden, dummy_attn_metadata
+
+        # One [num_tokens, target_hidden] tensor per tagged target layer,
+        # matching what the runner hands the real update (distinct storage to
+        # avoid Dynamo alias guards).
+        target_hidden = self.vllm_config.model_config.get_hidden_size()
         dtype = self.draft_model.model.embed_tokens.weight.dtype
         dummy_hidden = [
             torch.zeros((num_tokens, target_hidden), dtype=dtype, device=runner.device)
@@ -860,9 +887,11 @@ class DFlashProposer:
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
         )
-        entry = (dummy_hidden, dummy_attn_metadata)
-        self._dummy_kv_input_cache[key] = entry
-        return entry
+        self._dummy_kv_input_cache[key] = (
+            dummy_hidden if num_tokens <= 512 else None,
+            dummy_attn_metadata,
+        )
+        return dummy_hidden, dummy_attn_metadata
 
     def _dummy_precompute_and_update_kv_cache(
         self,
@@ -1058,37 +1087,82 @@ class DFlashProposer:
         """
         assert self.draft_model is not None
         self_model = self.draft_model.model
-        if isinstance(hidden_states, (list, tuple)):
-            target_hidden = (
-                hidden_states[0]
-                if len(hidden_states) == 1
-                else torch.cat(hidden_states, dim=-1)
-            )
-        else:
-            target_hidden = hidden_states
-
-        # Only opt into TPU-specific hooks; upstream methods with a similar
-        # name may call GPU custom ops. Other drafts use the TPU path below.
         tpu_precompute = getattr(
             self.draft_model, "tpu_precompute_and_store_context_kv", None
         )
-        if callable(tpu_precompute):
-            return tpu_precompute(target_hidden, positions, draft_md_tuple)
-        if getattr(type(self.draft_model), "owns_context_kv", False):
-            return self.draft_model.precompute_and_store_context_kv(
-                target_hidden, positions, draft_md_tuple
-            )
+        owns_context_kv = getattr(type(self.draft_model), "owns_context_kv", False)
+        fc_layer = getattr(self_model, "fc", None)
+        fc_weight = getattr(fc_layer, "weight", None) if fc_layer is not None else None
+        can_stream_fc = (
+            not callable(tpu_precompute)
+            and not owns_context_kv
+            and isinstance(hidden_states, (list, tuple))
+            and len(hidden_states) > 1
+            and getattr(self_model, "use_aux_hidden_state", True)
+            and fc_layer is not None
+            and type(fc_layer).__name__ in ("Linear", "ReplicatedLinear")
+            and isinstance(fc_weight, torch.Tensor)
+            and fc_weight.ndim == 2
+            and not hasattr(fc_layer, "weight_scale")
+            and not hasattr(fc_layer, "weight_scale_inv")
+        )
+        if can_stream_fc:
+            from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 
-        # Collapse the concatenated aux hidden states to the draft's width.
-        # `combine_hidden_states` is the modern spelling; bare `fc` is what
-        # drafters that predate it expose. The concatenated width is one
-        # target hidden size per tagged layer.
-        if hasattr(self.draft_model, "combine_hidden_states"):
-            target_hidden = self.draft_model.combine_hidden_states(target_hidden)
-        elif (fc_layer := getattr(self_model, "fc", None)) is not None:
-            target_hidden = fc_layer(target_hidden)
-            if isinstance(target_hidden, tuple):
-                target_hidden = target_hidden[0]
+            # Accumulate fc(cat(hidden_states, dim=-1)) block-by-block without
+            # materializing the [num_tokens, N * H] concat tensor (1.64 GiB at
+            # P=24576 on Kimi-K3.1-Pro).
+            flipped = getattr(fc_layer, WEIGHT_FLIPPED_ATTR, False)
+            total_in = sum(h.shape[-1] for h in hidden_states)
+            expected_in = fc_weight.shape[0] if flipped else fc_weight.shape[1]
+            if expected_in == total_in:
+                acc: torch.Tensor | None = None
+                offset = 0
+                for h in hidden_states:
+                    width = h.shape[-1]
+                    if flipped:
+                        part = torch.matmul(h, fc_weight[offset : offset + width])
+                    else:
+                        part = F.linear(h, fc_weight[:, offset : offset + width])
+                    acc = part if acc is None else (acc + part)
+                    offset += width
+                assert acc is not None
+                bias = getattr(fc_layer, "bias", None)
+                if bias is not None and not getattr(fc_layer, "skip_bias_add", False):
+                    acc = acc + bias
+                target_hidden = acc
+            else:
+                can_stream_fc = False
+
+        if not can_stream_fc:
+            if isinstance(hidden_states, (list, tuple)):
+                target_hidden = (
+                    hidden_states[0]
+                    if len(hidden_states) == 1
+                    else torch.cat(hidden_states, dim=-1)
+                )
+            else:
+                target_hidden = hidden_states
+
+            # Only opt into TPU-specific hooks; upstream methods with a similar
+            # name may call GPU custom ops. Other drafts use the TPU path below.
+            if callable(tpu_precompute):
+                return tpu_precompute(target_hidden, positions, draft_md_tuple)
+            if owns_context_kv:
+                return self.draft_model.precompute_and_store_context_kv(
+                    target_hidden, positions, draft_md_tuple
+                )
+
+            # Collapse the concatenated aux hidden states to the draft's width.
+            # `combine_hidden_states` is the modern spelling; bare `fc` is what
+            # drafters that predate it expose. The concatenated width is one
+            # target hidden size per tagged layer.
+            if hasattr(self.draft_model, "combine_hidden_states"):
+                target_hidden = self.draft_model.combine_hidden_states(target_hidden)
+            elif fc_layer is not None:
+                target_hidden = fc_layer(target_hidden)
+                if isinstance(target_hidden, tuple):
+                    target_hidden = target_hidden[0]
 
         if hasattr(self_model, "hidden_norm"):
             target_hidden = self_model.hidden_norm(target_hidden)
@@ -1135,14 +1209,18 @@ class DFlashProposer:
         roped_k_all = roped_k_flat.view(L, num_ctx, nkv, hd)
         roped_q_all = dummy_q_roped_flat.view(L, num_ctx, nq, hd)
 
-        # 2. update kv cache in the compiled graph so XLA can fuse the mutations
+        # 2. update kv cache in the compiled graph so XLA can fuse the mutations.
+        # Return a tiny 1-element anchor across all layers instead of echoing
+        # `hidden_states` (which would pin 5x[24576, 7168] = 1.64 GiB through
+        # the entire graph and prevent XLA buffer reuse).
+        anchor: torch.Tensor | None = None
         for i, layer in enumerate(self.draft_model.model.layers):
             attn_obj = layer.self_attn.attn
             kv_cache = attn_obj.kv_cache
             attn_impl = attn_obj.impl
 
             # Use normal forward pass to run RPA v3 and update KV cache
-            attn_impl.forward(
+            out = attn_impl.forward(
                 layer=attn_obj,
                 query=roped_q_all[i],
                 key=roped_k_all[i],
@@ -1150,8 +1228,10 @@ class DFlashProposer:
                 kv_cache=kv_cache,
                 attn_metadata=draft_md_tuple[i],
             )
+            token0 = out.reshape(-1)[:1]
+            anchor = token0 if anchor is None else (anchor + token0)
 
-        return hidden_states
+        return anchor if anchor is not None else positions[:1]
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _dflash_forward_and_sample(
