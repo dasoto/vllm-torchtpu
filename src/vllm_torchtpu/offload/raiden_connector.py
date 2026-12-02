@@ -512,6 +512,69 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     num_cached_tokens // group_config.tokens_per_chunk
                 )
 
+    def _reachable_store_block_mask(
+        self,
+        group_config,
+        start_chunk_idx: int,
+        end_chunk_idx: int,
+        final_segment_end_chunk_idx: int | None,
+        reachable_boundaries: tuple[int, ...],
+    ) -> list[bool] | None:
+        if (
+            self.config.supports_partial_tail
+            and group_config.group_idx in self._swa_non_cow_group_ids
+        ):
+            # Local non-DCP SWA draft groups (e.g. DSpark under DCP=16) hold
+            # `tokens_per_block == tokens_per_hash` tokens per physical block,
+            # NOT `kv_cache_spec.block_size * dcp_world_size`. Under
+            # `supports_partial_tail=True`, recall can land on any
+            # `tokens_per_hash`-aligned boundary (not only full-attention
+            # `alignment_tokens` super-blocks), so compute the SWA window mask
+            # with the group's effective DCP factor and `tokens_per_hash`
+            # alignment.
+            from dataclasses import replace
+
+            from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+            blocks_per_chunk = self.config.blocks_per_chunk
+            kv_cache_spec = group_config.kv_cache_spec
+            if isinstance(kv_cache_spec, SlidingWindowSpec) and (
+                kv_cache_spec.extra_retained_tokens
+            ):
+                kv_cache_spec = replace(
+                    kv_cache_spec,
+                    sliding_window=(
+                        kv_cache_spec.sliding_window
+                        + kv_cache_spec.extra_retained_tokens
+                    ),
+                    extra_retained_tokens=0,
+                )
+            eff_dcp = max(
+                1, group_config.tokens_per_block // kv_cache_spec.block_size
+            )
+            return group_config.manager_cls.reachable_block_mask(
+                start_block=start_chunk_idx * blocks_per_chunk,
+                end_block=end_chunk_idx * blocks_per_chunk,
+                alignment_tokens=self.config.tokens_per_hash,
+                kv_cache_spec=kv_cache_spec,
+                use_eagle=group_config.is_eagle_group,
+                retention_interval=self.config.retention_interval,
+                reachable_boundaries=reachable_boundaries,
+                dcp_world_size=eff_dcp,
+                final_segment_end_block=(
+                    final_segment_end_chunk_idx * blocks_per_chunk
+                    if final_segment_end_chunk_idx is not None
+                    else None
+                ),
+            )
+        return super()._reachable_store_block_mask(
+            group_config=group_config,
+            start_chunk_idx=start_chunk_idx,
+            end_chunk_idx=end_chunk_idx,
+            final_segment_end_chunk_idx=final_segment_end_chunk_idx,
+            reachable_boundaries=reachable_boundaries,
+        )
+
     def _build_partial_tail_store_jobs(self, scheduler_output: SchedulerOutput):
         block_state = scheduler_output.kv_connector_block_state
         handoffs = block_state.boundary_state_offloads if block_state else None
