@@ -435,15 +435,16 @@ def int8_all_gather_dim0(group: Any, x: torch.Tensor) -> torch.Tensor:
         and x.shape[1] >= 2048
     ):
         if os.environ.get("TPU_K3_SP_FP8_AG", "0") == "1":
-            x_f32 = x.to(torch.float32)
-            scale = x_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 448.0
+            amax = x.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp(min=1e-6)
+            inv_scale = (448.0 / amax).to(torch.bfloat16)
+            scale = (amax / 448.0).to(torch.bfloat16)
             q = (
-                torch.clamp(x_f32 / scale, -448.0, 448.0)
+                torch.clamp(x * inv_scale, -448.0, 448.0)
                 .to(torch.float8_e4m3fn)
                 .view(torch.int8)
             )
             q_g = group.all_gather(q, dim=0)
-            s_g = group.all_gather(scale.to(torch.bfloat16), dim=0)
+            s_g = group.all_gather(scale, dim=0)
             return q_g.view(torch.float8_e4m3fn).to(torch.bfloat16) * s_g
         if os.environ.get("TPU_K3_SP_INT8_AG", "0") == "1":
             x_f32 = x.to(torch.float32)
@@ -471,23 +472,21 @@ def int8_reduce_scatter_dim0(group: Any, x: torch.Tensor) -> torch.Tensor:
         if os.environ.get("TPU_K3_SP_FP8_RS", "0") == "1":
             from vllm_torchtpu.distributed.collectives import all_to_all
 
-            x_f32 = x.to(torch.float32)
-            scale = x_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 448.0
+            amax = x.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp(min=1e-6)
+            inv_scale = (448.0 / amax).to(torch.bfloat16)
+            scale = (amax / 448.0).to(torch.bfloat16)
             q = (
-                torch.clamp(x_f32 / scale, -448.0, 448.0)
+                torch.clamp(x * inv_scale, -448.0, 448.0)
                 .to(torch.float8_e4m3fn)
                 .view(torch.int8)
             )
             q_send = q.reshape(ws, -1, x.shape[-1])
-            s_send = scale.to(torch.bfloat16).reshape(ws, -1, 1)
+            s_send = scale.reshape(ws, -1, 1)
             q_recv = all_to_all(q_send, group)
             s_recv = all_to_all(s_send, group)
             return (
-                (
-                    q_recv.view(torch.float8_e4m3fn).to(torch.float32)
-                    * s_recv.to(torch.float32)
-                )
-                .sum(dim=0)
+                (q_recv.view(torch.float8_e4m3fn).to(torch.bfloat16) * s_recv)
+                .sum(dim=0, dtype=torch.float32)
                 .to(x.dtype)
             )
         if os.environ.get("TPU_K3_SP_INT8_RS", "0") == "1":

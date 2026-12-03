@@ -110,28 +110,26 @@ def cp_lse_ag_out_rs(
         t_dim, h_tot, d_dim = weighted.shape
         h_loc = h_tot // ws
         if use_fp8_rs:
-            w_f32 = weighted.to(torch.float32)
-            scale = w_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 448.0
+            amax = (
+                weighted.abs()
+                .amax(dim=-1, keepdim=True)
+                .to(torch.float32)
+                .clamp(min=1e-6)
+            )
+            inv_scale = 448.0 / amax
+            scale = (amax / 448.0).to(torch.bfloat16)
             q = (
-                torch.clamp(w_f32 / scale, -448.0, 448.0)
+                torch.clamp(weighted * inv_scale, -448.0, 448.0)
                 .to(torch.float8_e4m3fn)
                 .view(torch.int8)
             )
             q_send = q.reshape(t_dim, ws, h_loc, d_dim).transpose(0, 1).contiguous()
-            s_send = (
-                scale.to(torch.bfloat16)
-                .reshape(t_dim, ws, h_loc, 1)
-                .transpose(0, 1)
-                .contiguous()
-            )
+            s_send = scale.reshape(t_dim, ws, h_loc, 1).transpose(0, 1).contiguous()
             q_recv = all_to_all(q_send, group)
             s_recv = all_to_all(s_send, group)
             merged = (
-                (
-                    q_recv.view(torch.float8_e4m3fn).to(torch.float32)
-                    * s_recv.to(torch.float32)
-                )
-                .sum(dim=0)
+                (q_recv.view(torch.float8_e4m3fn).to(torch.bfloat16) * s_recv)
+                .sum(dim=0, dtype=torch.float32)
                 .to(output.dtype)
             )
         else:
