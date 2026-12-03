@@ -209,6 +209,47 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
     logger.info("Applied TPU patch: align Mamba prefill splits to scheduler blocks.")
 
 
+def _patch_vllm_swa_admission_cap() -> None:
+    """Optionally cap ``max_in_flight_tokens`` in ``SlidingWindowSpec`` admission.
+
+    Under wide chunked prefill (e.g. ``max_num_batched_tokens=24576``) with
+    ``--async-scheduling``, ``SlidingWindowSpec.max_admission_blocks_per_request``
+    reserves ``cdiv(sliding_window - 1 + 2 * 24576, block_size) + 1`` (~101)
+    unified HBM blocks per request even for a 2048-token draft SWA group that
+    holds only 5 blocks at decode and frees skipped prefill blocks after each
+    step. Setting ``TPU_SWA_ADMISSION_IN_FLIGHT_TOKENS`` (e.g. ``512``) bounds
+    the per-request reservation to steady-state window size while
+    ``SrptPrefillScheduler`` reserves one shared step-level transient SWA
+    buffer (``cdiv(max_num_batched_tokens, swa_block_size)``) per DP engine.
+    """
+    import os
+    from functools import wraps
+
+    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    original = SlidingWindowSpec.max_admission_blocks_per_request
+    if getattr(original, "_tpu_swa_admission_cap_patch", False):
+        return
+
+    @wraps(original)
+    def capped_max_admission_blocks(
+        self, max_in_flight_tokens: int, max_model_len: int
+    ) -> int:
+        raw = os.environ.get("TPU_SWA_ADMISSION_IN_FLIGHT_TOKENS", "").strip()
+        if raw:
+            cap = max(0, int(raw))
+            max_in_flight_tokens = min(max_in_flight_tokens, cap)
+        return original(self, max_in_flight_tokens, max_model_len)
+
+    capped_max_admission_blocks._tpu_swa_admission_cap_patch = True
+    SlidingWindowSpec.max_admission_blocks_per_request = capped_max_admission_blocks
+    logger.info(
+        "Applied TPU patch: SlidingWindowSpec admission cap hook "
+        "(TPU_SWA_ADMISSION_IN_FLIGHT_TOKENS=%r).",
+        os.environ.get("TPU_SWA_ADMISSION_IN_FLIGHT_TOKENS", ""),
+    )
+
+
 def _patch_vllm_aot_compile_cache_key() -> None:
     """Include the TPU compiler hash, and the trace ordinal, in vLLM's outer
     AOT cache key."""

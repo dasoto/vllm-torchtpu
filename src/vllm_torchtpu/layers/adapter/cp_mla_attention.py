@@ -77,18 +77,29 @@ def all_gather_heads(q: torch.Tensor, spans_pcp: bool = False) -> torch.Tensor:
     if group is None or int(group.world_size) == 1:
         return q
     if (
-        os.environ.get("TPU_K3_SP_INT8_AG", "0") == "1"
-        and q.dtype == torch.bfloat16
+        q.dtype == torch.bfloat16
         and q.ndim == 3
         and q.shape[0] >= 512
         and q.shape[-1] >= 256
     ):
-        q_f32 = q.to(torch.float32)
-        scale = q_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0
-        qq = torch.clamp(torch.round(q_f32 / scale), -127.0, 127.0).to(torch.int8)
-        qq_g = group.all_gather(qq.contiguous(), dim=1)
-        s_g = group.all_gather(scale.to(torch.bfloat16).contiguous(), dim=1)
-        return qq_g.to(torch.bfloat16) * s_g
+        if os.environ.get("TPU_K3_SP_FP8_AG", "0") == "1":
+            q_f32 = q.to(torch.float32)
+            scale = q_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 448.0
+            qq = (
+                torch.clamp(q_f32 / scale, -448.0, 448.0)
+                .to(torch.float8_e4m3fn)
+                .view(torch.int8)
+            )
+            qq_g = group.all_gather(qq.contiguous(), dim=1)
+            s_g = group.all_gather(scale.to(torch.bfloat16).contiguous(), dim=1)
+            return qq_g.view(torch.float8_e4m3fn).to(torch.bfloat16) * s_g
+        if os.environ.get("TPU_K3_SP_INT8_AG", "0") == "1":
+            q_f32 = q.to(torch.float32)
+            scale = q_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0
+            qq = torch.clamp(torch.round(q_f32 / scale), -127.0, 127.0).to(torch.int8)
+            qq_g = group.all_gather(qq.contiguous(), dim=1)
+            s_g = group.all_gather(scale.to(torch.bfloat16).contiguous(), dim=1)
+            return qq_g.to(torch.bfloat16) * s_g
     return group.all_gather(q.contiguous(), dim=1)
 
 

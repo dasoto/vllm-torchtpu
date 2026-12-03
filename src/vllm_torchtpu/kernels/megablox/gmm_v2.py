@@ -1103,7 +1103,10 @@ def calculate_tiling(
         and rhs_dtype == jnp.float4_e2m1fn
         and getattr(tpu_info, "generation", 7) < 7
     )
-    use_v6e_fp4_prefill_buckets = is_v6e_fp4 and dims.size_m > 8192
+    prefill_min_m = int(
+        os.environ.get("TPU_GMM_V6E_PREFILL_MIN_M", "16384") or "16384"
+    )
+    use_v6e_fp4_prefill_buckets = is_v6e_fp4 and dims.size_m > prefill_min_m
     if lhs_cfgs.should_quantize:
         tile_m *= 2
     elif use_v6e_fp4_prefill_buckets:

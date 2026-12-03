@@ -67,6 +67,7 @@ Select with ``--scheduler-cls``
 """
 
 import math
+import os
 import time
 from collections import OrderedDict, deque
 from itertools import chain, islice
@@ -163,11 +164,28 @@ class SrptPrefillScheduler(AsyncScheduler):
         self._attn_steps = 0
         self._attn_cap_on_steps = 0
         self._attn_capped_chunks = 0
+        # When TPU_SWA_ADMISSION_IN_FLIGHT_TOKENS bounds per-request SWA
+        # reservations to steady-state window size, reserve ONE shared
+        # step-level transient SWA buffer (sum of all tokens in a single
+        # prefill step cannot exceed max_num_batched_tokens) whenever any
+        # prefill is in flight so mid-prefill allocation never runs short.
+        self._swa_step_transient_blocks = 0
+        swa_cap_raw = os.environ.get("TPU_SWA_ADMISSION_IN_FLIGHT_TOKENS", "").strip()
+        if swa_cap_raw and coordinator is not None:
+            from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+            max_batched = int(self.scheduler_config.max_num_batched_tokens or 0)
+            for mgr in coordinator.single_type_managers:
+                spec = getattr(mgr, "kv_cache_spec", None)
+                if isinstance(spec, SlidingWindowSpec) and spec.block_size > 0:
+                    self._swa_step_transient_blocks += (
+                        max_batched + spec.block_size - 1
+                    ) // spec.block_size
         logger.info(
             "SrptPrefillScheduler active (max_consecutive_holds=%d, "
             "attn_work_cap=%d, attn_tile_tokens=%d, cadence_no_escape=%s, "
             "promote_warm_waiting=%s, session_priority=%s, "
-            "shared_prefix_checkpoint=%s)",
+            "shared_prefix_checkpoint=%s, swa_step_transient_blocks=%d)",
             self.max_consecutive_holds,
             self.attn_work_cap,
             self.attn_tile_tokens,
@@ -175,7 +193,14 @@ class SrptPrefillScheduler(AsyncScheduler):
             self.promote_warm_waiting,
             self.session_priority,
             self.shared_prefix_checkpoint_enabled,
+            self._swa_step_transient_blocks,
         )
+
+    def _inflight_prefill_reserved_blocks(self) -> int:
+        base = super()._inflight_prefill_reserved_blocks()
+        if self._swa_step_transient_blocks > 0 and self._inflight_prefills:
+            return base + self._swa_step_transient_blocks
+        return base
 
     def _record_external_block_hashes(self, output: SchedulerOutput) -> None:
         if self.connector is None or not output.num_scheduled_tokens:
