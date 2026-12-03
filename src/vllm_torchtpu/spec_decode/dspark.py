@@ -87,9 +87,10 @@ class DSparkProposer(DFlashProposer):
         # this. Set by load_model once the checkpoint's heads are known.
         self.use_confidence_head = False
         self._draft_confidences: DraftConfidences | None = None
-        # Optional `(v_start, v_end)` vocab slice for TP-sharded Markov greedy
-        # argmax; resolved once in load_model() outside torch.compile.
+        # Optional `(v_start, v_end)` vocab slice for opt-in TP-sharded Markov
+        # greedy argmax; resolved once in load_model() outside torch.compile.
         self._tp_sharded_markov_span: tuple[int, int] | None = None
+        self._tp_sharded_markov_w2: torch.Tensor | None = None
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -157,18 +158,26 @@ class DSparkProposer(DFlashProposer):
                 )
         self._tp_sharded_markov_span = self._detect_tp_sharded_markov_span()
         if self._tp_sharded_markov_span is not None:
+            v_start, v_end = self._tp_sharded_markov_span
+            self._tp_sharded_markov_w2 = (
+                self.draft_model.model.markov_head.markov_w2.weight[v_start:v_end]
+                .detach()
+                .contiguous()
+            )
             logger.info(
-                "DSpark: enabled TP-sharded Markov greedy argmax (vocab shard [%d:%d]).",
-                self._tp_sharded_markov_span[0],
-                self._tp_sharded_markov_span[1],
+                "DSpark: enabled opt-in TP-sharded Markov greedy argmax (vocab shard [%d:%d]).",
+                v_start,
+                v_end,
             )
 
     def _detect_tp_sharded_markov_span(self) -> tuple[int, int] | None:
-        """Return `(v_start, v_end)` when draft lm_head is TP-sharded without
-        vocab padding and markov_w2 is a replicated dense weight we can slice
-        locally per TP rank (1/TP HBM read & FLOPs, no full-vocab all-gather)."""
+        """Return `(v_start, v_end)` when explicitly opted in via
+        `TPU_DSPARK_TP_SHARDED_MARKOV=1`, draft lm_head is TP-sharded without
+        vocab padding, and markov_w2 is a replicated dense weight we can slice
+        locally per TP rank. Disabled by default (full-vocab Markov is ~2.4 ms
+        on P=64 and avoids TP-rank graph divergence)."""
         if (
-            os.environ.get("TPU_DSPARK_TP_SHARDED_MARKOV", "1") == "0"
+            os.environ.get("TPU_DSPARK_TP_SHARDED_MARKOV", "0") != "1"
             or self._draft_replicated
             or self.draft_model is None
         ):
@@ -271,14 +280,16 @@ class DSparkProposer(DFlashProposer):
         markov_embeds = []
         sample_start = 0 if self.sample_from_anchor else 1
 
-        # TP-sharded greedy Markov argmax fast path (resolved once in load_model).
-        if self._tp_sharded_markov_span is not None:
+        # Opt-in TP-sharded greedy Markov argmax path (resolved once in load_model).
+        if (
+            self._tp_sharded_markov_span is not None
+            and self._tp_sharded_markov_w2 is not None
+        ):
             v_start, v_end = self._tp_sharded_markov_span
+            shard_size = v_end - v_start
             lm_head = self.draft_model.lm_head
             lp = self.draft_model.logits_processor
-            w2_shard = self.draft_model.model.markov_head.markov_w2.weight[
-                v_start:v_end
-            ]
+            w2_shard = self._tp_sharded_markov_w2
             local_logits = lp._apply_head(lm_head, valid_hidden, None)
             local_logits_3d = local_logits.view(
                 padded_num_reqs, block_size, local_logits.shape[-1]
@@ -288,19 +299,16 @@ class DSparkProposer(DFlashProposer):
                 markov_embed = self.draft_model.markov_embed(prev)
                 local_bias = F.linear(markov_embed, w2_shard)
                 local_val, local_idx = (local_logits_3d[:, i] + local_bias).max(dim=-1)
-                packed = torch.stack(
-                    [
-                        local_val.to(torch.float32).view(torch.int32),
-                        local_idx.to(torch.int32) + v_start,
-                    ],
-                    dim=0,
-                ).unsqueeze(0)
-                gathered = tp_group.all_gather(packed, dim=0)
-                all_vals = gathered[:, 0].view(torch.float32)
-                all_ids = gathered[:, 1]
+                all_vals = tp_group.all_gather(
+                    local_val.to(torch.float32).unsqueeze(0).contiguous(), dim=0
+                )
+                all_ids = tp_group.all_gather(
+                    local_idx.to(torch.int32).unsqueeze(0).contiguous(), dim=0
+                )
                 best_rank = all_vals.argmax(dim=0)
+                best_local = all_ids.gather(0, best_rank.unsqueeze(0)).squeeze(0)
                 draft_id = (
-                    all_ids.gather(0, best_rank.unsqueeze(0)).squeeze(0).to(torch.int64)
+                    best_rank.to(torch.int64) * shard_size + best_local.to(torch.int64)
                 )
                 step = self.draft_model.map_draft_to_target(draft_id)
                 draft_tokens.append(step)

@@ -146,7 +146,7 @@ def make_ragged_ep_moe_local_fn(
     max_routes_override: int,
     use_int8: bool,
     per_peer: bool,
-    per_peer_max_routes: int = 4096,
+    per_peer_max_routes: int = 0,
     use_return_int8: bool = False,
     axis_name: str = EP_AXIS_NAME,
     a2a_fn: Callable[..., jax.Array] = jax.lax.ragged_all_to_all,
@@ -215,10 +215,9 @@ def make_ragged_ep_moe_local_fn(
         t_local, hidden = x_l.shape
         out_dtype = x_l.dtype
         m_send = t_local * topk
-        # On large prefill buckets (e.g. T_local=1536, topk=8 -> m_send=12288),
-        # per_peer adds an expensive jnp.searchsorted + local permute/unpermute
-        # (~310 ms across 92 layers). Keep per_peer only on small/decode shapes
-        # and route directly into expert-sorted order on prefill.
+        # Keep per_peer enabled by default (`per_peer_max_routes=0`) so XLA
+        # emits a single coalesced ep_size-peer ragged_all_to_all round rather
+        # than ep_size*e_local uncoalesced slices (~7x rounds on EP=128).
         eff_per_peer = per_peer and (
             per_peer_max_routes <= 0 or m_send <= per_peer_max_routes
         )
@@ -337,9 +336,16 @@ def make_ragged_ep_moe_local_fn(
         if eff_per_peer:
             eff_se = eff_dse[me].reshape(ep_size * e_local)
             run_ends = jnp.cumsum(eff_se)
-            run_idx = jnp.searchsorted(
-                run_ends, jnp.arange(r_cap, dtype=jnp.int32), side="right"
+            # Loop-free bit-exact equivalent of
+            # `jnp.searchsorted(run_ends, jnp.arange(r_cap), side="right")`:
+            # accumulate run-end counts via scatter-add (handles empty runs &
+            # drops >= r_cap) and take prefix sum.
+            marks = (
+                jnp.zeros((r_cap,), dtype=jnp.int32)
+                .at[run_ends]
+                .add(1, mode="drop")
             )
+            run_idx = jnp.cumsum(marks)
             row_e = jnp.where(
                 run_idx < ep_size * e_local,
                 jnp.remainder(run_idx, e_local),
@@ -454,7 +460,7 @@ def prebuild_ragged_ep_moe(
     use_return_int8 = bool(envs.TPU_K3_GENERIC_SP_RAGGED_A2A_RETURN_INT8)
     per_peer = bool(envs.TPU_K3_GENERIC_SP_RAGGED_A2A_PER_PEER)
     per_peer_max_routes = int(
-        os.environ.get("TPU_K3_RAGGED_A2A_PER_PEER_MAX_ROUTES", "4096") or "4096"
+        os.environ.get("TPU_K3_RAGGED_A2A_PER_PEER_MAX_ROUTES", "0") or "0"
     )
 
     key = (
@@ -521,7 +527,7 @@ def prebuild_ragged_ep_moe(
     base_op_name = (
         f"pallas::kimi_ragged_ep_moe_pp{per_peer_max_routes}"
         if per_peer and per_peer_max_routes > 0
-        else "pallas::kimi_ragged_ep_moe"
+        else ("pallas::kimi_ragged_ep_moe_sc" if per_peer else "pallas::kimi_ragged_ep_moe")
     )
     op_name = base_op_name if not _OPS else f"{base_op_name}_{len(_OPS)}"
     op = jax_op(
