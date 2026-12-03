@@ -14,6 +14,7 @@
 """Torch custom-op bridge for Kimi KDA on the fused conv1d + GDN v3 kernel."""
 
 import math
+import os
 from collections.abc import Callable
 from typing import TypeVar
 
@@ -554,26 +555,6 @@ def _pooled_kda_core(
 ) -> tuple[jax.Array, jax.Array]:
     num_reqs = state_indices.shape[0]
     window = num_spec_tokens + 1
-    dense_offsets = None
-    identity = 1 + jnp.arange(num_reqs, dtype=jnp.int32) * window
-    if num_spec_tokens:
-        if slot_read_offsets is None or ckpt_indices is None:
-            raise ValueError(
-                "Pooled KDA verify requires read offsets and checkpoint indices"
-            )
-        if ckpt_indices.shape != (num_reqs, window):
-            raise ValueError(
-                "Pooled KDA checkpoint indices must match the verify window"
-            )
-        # Manager blocks need not be contiguous. Keep every checkpoint in a
-        # contiguous scratch window, including untouched ragged/prefill tails.
-        # TODO: follow #889's is_shared=True path and access the unified pool
-        # directly via ckpt_indices[s, offset], avoiding per-step gather/scatter
-        # and dense checkpoint temporaries.
-        num_reqs *= window
-        dense_offsets = jnp.zeros(num_reqs + 1, dtype=jnp.int32)
-        dense_offsets = dense_offsets.at[identity].set(slot_read_offsets[state_indices])
-        state_indices = ckpt_indices.reshape(-1)
     num_heads = a_log.shape[0]
     head_dim = norm_weight.shape[0]
     kernel_size = conv_weight.shape[0]
@@ -629,6 +610,98 @@ def _pooled_kda_core(
             "KDA state regions exceed the pool block: "
             f"{layout.required_tokens} > {manager_rows}"
         )
+
+    # Direct unified-pool (`is_shared=True`) fast path: when each pool row is
+    # one 512-byte TPU granule (e.g. uint32[num_blocks, 512, 128]) and the SSM
+    # and conv regions align exactly to granule boundaries with no head-shard
+    # permute, GDN v3 reads only each active sequence's `read_offset` block and
+    # writes its checkpoints directly in-place via Pallas async DMA, eliminating
+    # the per-layer gather/concat/slice/scatter over all `max_reqs * (1 + K)`
+    # checkpoint slots (~17 ms/step across 69 KDA layers).
+    lane_bytes = 128 * 4
+    ssm_exact_bytes = num_heads * head_dim * head_dim * ssm_elem_bytes
+    conv_exact_bytes = (kernel_size - 1) * 3 * num_heads * head_dim * conv_elem_bytes
+    can_direct_shared = (
+        os.environ.get("TPU_KDA_POOLED_DIRECT_SHARED", "1") != "0"
+        and conv_shard_heads is None
+        and split == 1
+        and ssm_dtype in (jnp.float32, jnp.bfloat16)
+        and conv_dtype == jnp.float32
+        and pool.ndim == 3
+        and pool.shape[-1] == 128
+        and 4 % jnp.dtype(pool.dtype).itemsize == 0
+        and tok_bytes == lane_bytes
+        and ssm_exact_bytes == layout.ssm_tokens * tok_bytes
+        and conv_exact_bytes % lane_bytes == 0
+    )
+    if can_direct_shared:
+        read_offsets = None
+        if num_spec_tokens:
+            if slot_read_offsets is None or ckpt_indices is None:
+                raise ValueError(
+                    "Pooled KDA verify requires read offsets and checkpoint indices"
+                )
+            if ckpt_indices.shape != (num_reqs, window):
+                raise ValueError(
+                    "Pooled KDA checkpoint indices must match the verify window"
+                )
+            read_offsets = slot_read_offsets[state_indices]
+        state_packing = 4 // jnp.dtype(pool.dtype).itemsize
+        pool_4d = pool.reshape(pool.shape[0], -1, state_packing, pool.shape[-1])
+        conv_weight_flat = jnp.transpose(
+            conv_weight.reshape(kernel_size, -1), (1, 0)
+        )[:, None]
+        win_dist = distribution if window_distribution is None else window_distribution
+        new_pool_4d, out = gdn_wrapper.fused_conv1d_gdn(
+            qkv=mixed_qkv,
+            b=beta,
+            a=raw_gate,
+            states=pool_4d,
+            conv_weight=conv_weight_flat,
+            conv_bias=None,
+            a_log=a_log,
+            dt_bias=dt_bias.reshape(num_heads, head_dim),
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            distribution=win_dist,
+            seq_lens=seq_lens,
+            read_offsets=read_offsets,
+            ckpt_indices=ckpt_indices,
+            n_kq=num_heads,
+            n_v=num_heads,
+            d_k=head_dim,
+            d_v=head_dim,
+            kernel_size=kernel_size,
+            attention_mode=gdn_config.AttentionMode.KDA,
+            gate_lower_bound=lower_bound,
+            recurrent_dtype=ssm_dtype,
+            conv_dtype=conv_dtype,
+            num_spec_tokens=num_spec_tokens,
+        )
+        num_tokens = mixed_qkv.shape[0]
+        output = out.reshape(num_tokens, num_heads, head_dim)
+        output = _gated_output_norm(
+            output, output_gate, norm_weight, eps, mixed_qkv.dtype
+        )
+        return output, new_pool_4d.reshape(pool.shape)
+
+    dense_offsets = None
+    identity = 1 + jnp.arange(num_reqs, dtype=jnp.int32) * window
+    if num_spec_tokens:
+        if slot_read_offsets is None or ckpt_indices is None:
+            raise ValueError(
+                "Pooled KDA verify requires read offsets and checkpoint indices"
+            )
+        if ckpt_indices.shape != (num_reqs, window):
+            raise ValueError(
+                "Pooled KDA checkpoint indices must match the verify window"
+            )
+        # Manager blocks need not be contiguous. Keep every checkpoint in a
+        # contiguous scratch window, including untouched ragged/prefill tails.
+        num_reqs *= window
+        dense_offsets = jnp.zeros(num_reqs + 1, dtype=jnp.int32)
+        dense_offsets = dense_offsets.at[identity].set(slot_read_offsets[state_indices])
+        state_indices = ckpt_indices.reshape(-1)
 
     # SSM region [0, ssm_tokens): typed view with one head_dim-wide lane group
     # per typed row. GDN v3 natively accepts both fp32 and bf16 recurrent
@@ -870,6 +943,8 @@ def build_kimi_pooled_kda_op(
         # Stored state order is part of the compiled program, including for
         # decode-local requests and prefix-cache seeds, not just PD loads.
         op_name += f"_conv_rank_blocks_v1_h{conv_shard_heads}"
+    elif os.environ.get("TPU_KDA_POOLED_DIRECT_SHARED", "1") != "0":
+        op_name += "_direct_shared_v1"
     pooled_op = pallas.jax_op(op_name, pooled_core, donate_argnums=(4,))
 
     def _fake_pooled(

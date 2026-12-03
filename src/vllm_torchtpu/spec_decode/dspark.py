@@ -34,11 +34,15 @@ drafts with the checkpoint's confidence head (``adaptive_verification.py``).
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple
 
 import torch
+import torch.nn.functional as F
 from vllm.config import VllmConfig
+from vllm.distributed.parallel_state import get_tp_group
 
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
@@ -196,11 +200,6 @@ class DSparkProposer(DFlashProposer):
         padded_num_reqs = hidden.shape[0] // block_size
         valid_hidden = hidden[: padded_num_reqs * block_size]
 
-        # Draft-vocab logits for every slot; the Markov bias is added in
-        # draft space and ids are remapped to target vocab after argmax.
-        logits = self.draft_model.compute_draft_logits(valid_hidden)
-        logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
-
         ids_3d = input_ids[: padded_num_reqs * block_size].view(
             padded_num_reqs, block_size
         )
@@ -208,15 +207,98 @@ class DSparkProposer(DFlashProposer):
         draft_tokens = []
         markov_embeds = []
         sample_start = 0 if self.sample_from_anchor else 1
-        for i in range(sample_start, block_size):
-            markov_embed = self.draft_model.markov_embed(prev)
-            bias = self.draft_model.markov_bias(markov_embed)
-            step = self.draft_model.map_draft_to_target(
-                (logits_3d[:, i] + bias).argmax(dim=-1)
+
+        # TP-sharded greedy Markov argmax fast path: keep lm_head logits
+        # sharded across TP ranks, project markov_embed against only this
+        # rank's slice of the replicated markov_w2 weight (1/TP HBM read &
+        # FLOPs), and all-gather only [2, B] (local_max_val, global_id) per
+        # step instead of gathering full [B*K, V] logits and running full-vocab
+        # Markov bias on every rank.
+        lm_head = getattr(self.draft_model, "lm_head", None)
+        lp = getattr(self.draft_model, "logits_processor", None)
+        self_model = getattr(self.draft_model, "model", None)
+        markov_head = (
+            getattr(self_model, "markov_head", None) if self_model is not None else None
+        )
+        markov_w2 = (
+            getattr(markov_head, "markov_w2", None)
+            if markov_head is not None
+            else None
+        )
+        w2_weight = getattr(markov_w2, "weight", None) if markov_w2 is not None else None
+        shard_indices = getattr(lm_head, "shard_indices", None) if lm_head is not None else None
+        use_tp_sharded_markov = (
+            os.environ.get("TPU_DSPARK_TP_SHARDED_MARKOV", "1") != "0"
+            and not self._draft_replicated
+            and lm_head is not None
+            and getattr(lm_head, "tp_size", 1) > 1
+            and getattr(lm_head, "bias", None) is None
+            and lp is not None
+            and getattr(lp, "scale", 1.0) == 1.0
+            and getattr(lp, "soft_cap", None) is None
+            and getattr(lp, "org_vocab_size", 0) == getattr(lp, "vocab_size", -1)
+            and hasattr(lp, "_apply_head")
+            and shard_indices is not None
+            and shard_indices.num_org_elements == shard_indices.num_elements
+            and markov_w2 is not None
+            and getattr(markov_w2, "tp_size", 1) == 1
+            and getattr(markov_w2, "bias", None) is None
+            and isinstance(w2_weight, torch.Tensor)
+            and w2_weight.ndim == 2
+            and not getattr(markov_w2, WEIGHT_FLIPPED_ATTR, False)
+            and not hasattr(markov_w2, "weight_scale")
+            and not hasattr(markov_w2, "weight_scale_inv")
+            and w2_weight.shape[0] == getattr(lp, "org_vocab_size", -1)
+            and int(shard_indices.org_vocab_end_index) <= w2_weight.shape[0]
+        )
+
+        if use_tp_sharded_markov:
+            assert lm_head is not None and lp is not None
+            assert w2_weight is not None and shard_indices is not None
+            local_logits = lp._apply_head(lm_head, valid_hidden, None)
+            local_logits_3d = local_logits.view(
+                padded_num_reqs, block_size, local_logits.shape[-1]
             )
-            draft_tokens.append(step)
-            markov_embeds.append(markov_embed)
-            prev = step
+            v_start = int(shard_indices.org_vocab_start_index)
+            v_end = int(shard_indices.org_vocab_end_index)
+            w2_shard = w2_weight[v_start:v_end]
+            tp_group = get_tp_group()
+            for i in range(sample_start, block_size):
+                markov_embed = self.draft_model.markov_embed(prev)
+                local_bias = F.linear(markov_embed, w2_shard)
+                local_val, local_idx = (local_logits_3d[:, i] + local_bias).max(dim=-1)
+                packed = torch.stack(
+                    [
+                        local_val.to(torch.float32).view(torch.int32),
+                        local_idx.to(torch.int32) + v_start,
+                    ],
+                    dim=0,
+                ).unsqueeze(0)
+                gathered = tp_group.all_gather(packed, dim=0)
+                all_vals = gathered[:, 0].view(torch.float32)
+                all_ids = gathered[:, 1]
+                best_rank = all_vals.argmax(dim=0)
+                draft_id = (
+                    all_ids.gather(0, best_rank.unsqueeze(0)).squeeze(0).to(torch.int64)
+                )
+                step = self.draft_model.map_draft_to_target(draft_id)
+                draft_tokens.append(step)
+                markov_embeds.append(markov_embed)
+                prev = step
+        else:
+            # Draft-vocab logits for every slot; the Markov bias is added in
+            # draft space and ids are remapped to target vocab after argmax.
+            logits = self.draft_model.compute_draft_logits(valid_hidden)
+            logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
+            for i in range(sample_start, block_size):
+                markov_embed = self.draft_model.markov_embed(prev)
+                bias = self.draft_model.markov_bias(markov_embed)
+                step = self.draft_model.map_draft_to_target(
+                    (logits_3d[:, i] + bias).argmax(dim=-1)
+                )
+                draft_tokens.append(step)
+                markov_embeds.append(markov_embed)
+                prev = step
         draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
 
         if not self.use_confidence_head:
