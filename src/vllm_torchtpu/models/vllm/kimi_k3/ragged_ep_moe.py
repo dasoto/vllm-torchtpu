@@ -135,6 +135,33 @@ def _unpack_int8_with_scale(
     return (q.astype(jnp.float32) * scale).astype(out_dtype)
 
 
+def _pack_fp8_with_scale(x: jax.Array) -> jax.Array:
+    """Quantize ``[rows, hidden]`` activations to fp8_e4m3fn and append f32 row scale."""
+    rows, hidden = x.shape
+    amax = jnp.max(jnp.abs(x), axis=-1, keepdims=True).astype(jnp.float32)
+    row_scale = jnp.maximum(amax * (1.0 / 448.0), 1e-12)
+    inv_scale = (1.0 / row_scale).astype(x.dtype)
+    q_fp8 = jnp.clip(x * inv_scale, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+    q = jax.lax.bitcast_convert_type(q_fp8, jnp.int8)
+    scale_bytes = jax.lax.bitcast_convert_type(row_scale, jnp.int8).reshape(rows, 4)
+    tail_width = _int8_packed_width(hidden) - hidden
+    if tail_width > 4:
+        scale_bytes = jnp.pad(scale_bytes, ((0, 0), (0, tail_width - 4)))
+    return jnp.concatenate([q, scale_bytes], axis=1)
+
+
+def _unpack_fp8_with_scale(
+    packed: jax.Array, hidden: int, out_dtype: Any
+) -> jax.Array:
+    """Unpack ``[rows, packed_width]`` fp8_e4m3fn + trailing 4-byte f32 scale."""
+    rows = packed.shape[0]
+    q = jax.lax.bitcast_convert_type(packed[:, :hidden], jnp.float8_e4m3fn)
+    scale = jax.lax.bitcast_convert_type(
+        packed[:, hidden : hidden + 4].reshape(rows, 1, 4), jnp.float32
+    ).reshape(rows, 1)
+    return (q.astype(jnp.float32) * scale).astype(out_dtype)
+
+
 def make_ragged_ep_moe_local_fn(
     *,
     ep_size: int,
@@ -148,6 +175,7 @@ def make_ragged_ep_moe_local_fn(
     per_peer: bool,
     per_peer_max_routes: int = 0,
     use_return_int8: bool = False,
+    use_return_fp8: bool = False,
     axis_name: str = EP_AXIS_NAME,
     a2a_fn: Callable[..., jax.Array] = jax.lax.ragged_all_to_all,
     expert_compute_fn: Callable[..., jax.Array] | None = None,
@@ -371,7 +399,19 @@ def make_ragged_ep_moe_local_fn(
                 recv_buf, w1_l, w2_l, w1_scale_l, w2_scale_l, group_sizes
             )
 
-        if use_return_int8:
+        if use_return_fp8:
+            packed_out = _pack_fp8_with_scale(gmm_out)
+            back_packed = a2a_fn(
+                packed_out,
+                jnp.zeros((m_send, packed_out.shape[1]), dtype=jnp.int8),
+                rev_in_off,
+                rev_send_sz,
+                rev_out_off,
+                rev_recv_sz,
+                axis_name=axis_name,
+            )
+            back_buf = _unpack_fp8_with_scale(back_packed, hidden, out_dtype)
+        elif use_return_int8:
             packed_out = _pack_int8_with_scale(gmm_out)
             back_packed = a2a_fn(
                 packed_out,
@@ -458,6 +498,9 @@ def prebuild_ragged_ep_moe(
     max_routes_override = int(envs.VLLM_TPU_MOE_EP_MAX_ROUTES)
     use_int8 = bool(envs.TPU_K3_GENERIC_SP_RAGGED_A2A_INT8)
     use_return_int8 = bool(envs.TPU_K3_GENERIC_SP_RAGGED_A2A_RETURN_INT8)
+    use_return_fp8 = (
+        os.environ.get("TPU_K3_GENERIC_SP_RAGGED_A2A_RETURN_FP8", "0") == "1"
+    )
     per_peer = bool(envs.TPU_K3_GENERIC_SP_RAGGED_A2A_PER_PEER)
     per_peer_max_routes = int(
         os.environ.get("TPU_K3_RAGGED_A2A_PER_PEER_MAX_ROUTES", "0") or "0"
@@ -474,6 +517,7 @@ def prebuild_ragged_ep_moe(
         max_routes_override,
         use_int8,
         use_return_int8,
+        use_return_fp8,
         per_peer,
         per_peer_max_routes,
     )
@@ -491,6 +535,7 @@ def prebuild_ragged_ep_moe(
         max_routes_override=max_routes_override,
         use_int8=use_int8,
         use_return_int8=use_return_int8,
+        use_return_fp8=use_return_fp8,
         per_peer=per_peer,
         per_peer_max_routes=per_peer_max_routes,
     )
@@ -540,13 +585,14 @@ def prebuild_ragged_ep_moe(
     op.register_fake(lambda latent, *_args: torch.empty_like(latent))
     _OPS[key] = op
     logger.info_once(
-        "Ragged EP MoE armed | ep=%d e_local=%d topk=%d act=%s int8=%s ret_int8=%s per_peer=%s per_peer_max_routes=%d max_routes=%d",
+        "Ragged EP MoE armed | ep=%d e_local=%d topk=%d act=%s int8=%s ret_int8=%s ret_fp8=%s per_peer=%s per_peer_max_routes=%d max_routes=%d",
         ep_size,
         e_local,
         topk,
         activation,
         use_int8,
         use_return_int8,
+        use_return_fp8,
         per_peer,
         per_peer_max_routes,
         max_routes_override,

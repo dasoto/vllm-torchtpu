@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import gc
+import os
 import time
 from typing import TYPE_CHECKING, cast
 
@@ -288,6 +290,23 @@ class DFlashProposer:
 
     def _load_draft_model(self) -> None:
         logger.info("Loading DFlash draft model...")
+        swa_override_raw = os.environ.get("TPU_DSPARK_SLIDING_WINDOW", "").strip()
+        if swa_override_raw:
+            swa_override = int(swa_override_raw)
+            hf_cfg = self.speculative_config.draft_model_config.hf_config
+            if getattr(hf_cfg, "sliding_window", None) is not None:
+                hf_cfg.sliding_window = min(int(hf_cfg.sliding_window), swa_override)
+            tl_cfg = getattr(hf_cfg, "transformer_layer_config", None)
+            if tl_cfg is not None and getattr(tl_cfg, "sliding_window", None) is not None:
+                tl_cfg.sliding_window = min(int(tl_cfg.sliding_window), swa_override)
+            dflash_cfg = getattr(hf_cfg, "dflash_config", None)
+            if isinstance(dflash_cfg, dict) and "swa_window_size" in dflash_cfg:
+                dflash_cfg["swa_window_size"] = min(
+                    int(dflash_cfg["swa_window_size"]), swa_override
+                )
+            logger.info(
+                "DFlash/DSpark: overriding draft sliding_window -> %d.", swa_override
+            )
         model_loader = get_model_loader(self.vllm_config.load_config)
         draft_tp1_ctx = (
             _force_draft_tp1() if self._draft_replicated else contextlib.nullcontext()
@@ -305,6 +324,87 @@ class DFlashProposer:
                 vllm_config=draft_vllm_config,
                 model_config=draft_model_config,
             )
+        self._maybe_shard_draft_fc()
+
+    def _maybe_shard_draft_fc(self) -> None:
+        """Optionally TP-shard the replicated DFlash/DSpark ``model.fc`` linear
+        layer along its input dimension (RowParallel + all_reduce) when
+        ``TPU_DSPARK_SHARD_FC=1`` to reclaim ~482 MB HBM per chip at TP=16."""
+        if (
+            os.environ.get("TPU_DSPARK_SHARD_FC", "0") != "1"
+            or self._draft_replicated
+            or self.draft_model is None
+        ):
+            return
+        inner = getattr(self.draft_model, "model", None)
+        fc = getattr(inner, "fc", None) if inner is not None else None
+        if (
+            fc is None
+            or getattr(fc, "bias", None) is not None
+            or not hasattr(fc, "weight")
+            or not hasattr(fc, "input_size")
+            or not hasattr(fc, "output_size")
+        ):
+            return
+        from vllm.distributed import (
+            get_tp_group,
+            tensor_model_parallel_all_reduce,
+        )
+
+        tp_group = get_tp_group()
+        tp_size = int(tp_group.world_size)
+        tp_rank = int(tp_group.rank_in_group)
+        in_size = int(fc.input_size)
+        out_size = int(fc.output_size)
+        if tp_size <= 1 or in_size % tp_size != 0:
+            return
+        w = fc.weight
+        chunk = in_size // tp_size
+        start = tp_rank * chunk
+        end = start + chunk
+        if tuple(w.shape) == (in_size, out_size):
+            w_shard = w[start:end, :].detach().clone().contiguous()
+            flipped = True
+        elif tuple(w.shape) == (out_size, in_size):
+            w_shard = w[:, start:end].detach().clone().contiguous()
+            flipped = False
+        else:
+            logger.warning(
+                "TPU_DSPARK_SHARD_FC: unexpected fc.weight shape %s for (%d, %d); skipping.",
+                tuple(w.shape),
+                in_size,
+                out_size,
+            )
+            return
+
+        class _TPShardedDraftFC(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.input_size = in_size
+                self.output_size = out_size
+                self.weight = torch.nn.Parameter(w_shard, requires_grad=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x_part = x[..., start:end]
+                partial = (
+                    torch.matmul(x_part, self.weight)
+                    if flipped
+                    else F.linear(x_part, self.weight)
+                )
+                return tensor_model_parallel_all_reduce(partial)
+
+        inner.fc = _TPShardedDraftFC()
+        del fc, w
+        gc.collect()
+        logger.info(
+            "DFlash/DSpark: TP-sharded model.fc along input dim [%d:%d]/%d "
+            "(flipped=%s, shard_bytes=%d MB).",
+            start,
+            end,
+            in_size,
+            flipped,
+            w_shard.numel() * w_shard.element_size() // (1024 * 1024),
+        )
 
     def _max_chunk_reqs(self) -> int:
         """Most requests one draft chunk holds.
