@@ -213,6 +213,19 @@ def get_tp_subgroup(subgroup_size: int):
     if subgroup_size in _subgroups:
         return _subgroups[subgroup_size]
 
+    # When the requested subgroup spans the entire TP group, reuse the TP
+    # GroupCoordinator directly so identity checks (`down_group is shared_group`)
+    # match and we avoid duplicating collectives or process groups.
+    import torch.distributed as dist
+
+    if dist.is_available() and dist.is_initialized():
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp = get_tp_group()
+        if int(tp.world_size) == subgroup_size:
+            _subgroups[subgroup_size] = tp
+            return tp
+
     groups = _contiguous_tp_subgroup_ranks(subgroup_size)
     if groups is None:
         _subgroups[subgroup_size] = None

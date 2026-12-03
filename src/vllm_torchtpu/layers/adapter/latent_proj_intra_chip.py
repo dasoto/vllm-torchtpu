@@ -34,11 +34,14 @@ latency would swamp the bandwidth saved.
 
 from __future__ import annotations
 
+import os
+
 import torch
 from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.distributed.intra_chip import get_intra_chip_group, get_tp_subgroup
 from vllm_torchtpu.logger import init_logger
 
@@ -102,10 +105,23 @@ class IntraChipColumnParallelLinear(ColumnParallelLinear):
                 else self._chip_group.all_gather(input_, dim=0)
             )
             output_parallel = self.quant_method.apply(self, gathered_in, bias)
-            gathered_out = self._chip_group.all_gather(output_parallel, dim=-1)
-            output = gathered_out.reshape(
-                self._chip_group.world_size, -1, self.output_size
-            )[self._chip_group.rank_in_group].contiguous()
+            ws = int(self._chip_group.world_size)
+            if (
+                os.environ.get("TPU_K3_SUBGROUP_A2A", "1") != "0"
+                and output_parallel.ndim == 2
+                and output_parallel.shape[0] % ws == 0
+                and output_parallel.shape[-1] * ws == self.output_size
+            ):
+                # Transpose sharding from [W * S_local, D/W] -> [S_local, D]
+                # via all-to-all (1/W wire traffic vs all_gather + slice).
+                send = output_parallel.reshape(ws, -1, output_parallel.shape[-1])
+                recv = all_to_all(send, self._chip_group)
+                output = recv.transpose(0, 1).contiguous().reshape(-1, self.output_size)
+            else:
+                gathered_out = self._chip_group.all_gather(output_parallel, dim=-1)
+                output = gathered_out.reshape(
+                    ws, -1, self.output_size
+                )[self._chip_group.rank_in_group].contiguous()
         else:
             output_parallel = self.quant_method.apply(self, input_, bias)
             output = self._chip_group.all_gather(output_parallel, dim=-1)

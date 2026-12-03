@@ -3043,6 +3043,18 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     )
                     chunk_outs: list[torch.Tensor] = []
                     barrier_op = layer.sparse_mla_dcp_chunk_barrier_op
+                    # Lag=2 lets chunk k's LSE merge + reduce_scatter overlap
+                    # with chunk k+1's Q all_gather + Sparse MLA kernel while
+                    # bounding live in-flight chunk memory to 2 chunks.
+                    chunk_lag = max(
+                        1,
+                        int(
+                            os.environ.get(
+                                "TPU_SPARSE_MLA_DCP_CHUNK_PIPELINE_LAG", "2"
+                            )
+                            or "1"
+                        ),
+                    )
                     use_fused_q = (
                         envs.TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER
                         and ql_nope_flat.dtype == q_pe_flat.dtype
@@ -3052,8 +3064,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         e = min(s + query_chunk, num_tokens)
                         ql_c = ql_nope_flat[s:e].contiguous()
                         qp_c = q_pe_flat[s:e].contiguous()
-                        if chunk_outs and barrier_op is not None:
-                            chunk_outs[-1], ql_c = barrier_op(chunk_outs[-1], ql_c)
+                        if len(chunk_outs) >= chunk_lag and barrier_op is not None:
+                            chunk_outs[-chunk_lag], ql_c = barrier_op(
+                                chunk_outs[-chunk_lag], ql_c
+                            )
                         if (
                             use_fused_q
                             and (fused_q_max_tokens <= 0 or (e - s) <= fused_q_max_tokens)

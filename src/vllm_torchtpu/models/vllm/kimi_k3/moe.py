@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import os
 import zlib
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, cast
@@ -37,6 +38,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.distributed.intra_chip import get_intra_chip_group, get_tp_subgroup
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import (
@@ -49,7 +51,11 @@ from vllm_torchtpu.layers.adapter.moe_hierarchical import (
 )
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
 
-from .collective_ops import FusedPrefillCollectives, GenericSPCollectives
+from .collective_ops import (
+    FusedPrefillCollectives,
+    GenericSPCollectives,
+    int8_all_gather_dim0,
+)
 from .kiloblox_ep_moe import (
     KILOBLOX_EP_MOE_OP_ATTR,
     kiloblox_ep_moe_supported,
@@ -86,10 +92,19 @@ class KimiRoutedOutputTransform(nn.Module):
 def _subgroup_feature_to_token_a2a(
     x: torch.Tensor, group, part: int
 ) -> torch.Tensor:
-    """Gather ``[S_local, W * part]`` across ``group`` and slice ``[W * S_local, part]``."""
+    """Transpose sharding across ``group`` from ``[S_local, W * part]`` to ``[W * S_local, part]``."""
     ws = int(group.world_size)
     if ws <= 1:
         return x
+    if (
+        os.environ.get("TPU_K3_SUBGROUP_A2A", "1") != "0"
+        and x.ndim == 2
+        and x.shape[-1] == ws * part
+    ):
+        s_local = x.shape[0]
+        send = x.reshape(s_local, ws, part).transpose(0, 1).contiguous()
+        recv = all_to_all(send, group)
+        return recv.reshape(ws * s_local, part)
     rank = int(group.rank_in_group)
     return group.all_gather(x, dim=0).narrow(-1, rank * part, part).contiguous()
 
@@ -520,15 +535,21 @@ class KimiMoE(nn.Module):
         router_logits, _ = self.gate(hidden_states)
         shared_group = getattr(self, "shared_group", None)
         down_group = getattr(self.routed_expert_down_proj, "_chip_group", None)
+        same_group = down_group is shared_group or (
+            down_group is not None
+            and shared_group is not None
+            and tuple(getattr(down_group, "ranks", ()))
+            == tuple(getattr(shared_group, "ranks", ()))
+        )
         share_sub_gather = (
             sequence_parallel
             and shared_group is not None
-            and down_group is shared_group
+            and same_group
             and int(shared_group.world_size) > 1
             and self.shared_experts is not None
         )
         sub_hidden = (
-            shared_group.all_gather(hidden_states, dim=0)
+            int8_all_gather_dim0(shared_group, hidden_states)
             if share_sub_gather
             else None
         )

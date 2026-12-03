@@ -13,6 +13,7 @@
 # limitations under the License.
 """Torch bridges for K3's sequence-parallel prefill collectives."""
 
+import os
 from functools import lru_cache
 from typing import Any
 
@@ -423,6 +424,25 @@ class _ProcessGroupCollectiveAdapter:
         return out
 
 
+def int8_all_gather_dim0(group: Any, x: torch.Tensor) -> torch.Tensor:
+    """Optional per-token symmetric int8 dim-0 all-gather for large SP prefill
+    bf16 activations (halves ICI wire bytes when TPU_K3_SP_INT8_AG=1)."""
+    if (
+        os.environ.get("TPU_K3_SP_INT8_AG", "0") == "1"
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.shape[0] >= 512
+        and x.shape[1] >= 2048
+    ):
+        x_f32 = x.to(torch.float32)
+        scale = x_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0
+        q = torch.clamp(torch.round(x_f32 / scale), -127.0, 127.0).to(torch.int8)
+        q_g = group.all_gather(q, dim=0)
+        s_g = group.all_gather(scale.to(torch.bfloat16), dim=0)
+        return q_g.to(torch.bfloat16) * s_g
+    return group.all_gather(x, dim=0)
+
+
 class GenericSPCollectives:
     """Process-group SP collectives for multi-host / DP>=1 Kimi K3 deployments."""
 
@@ -445,6 +465,8 @@ class GenericSPCollectives:
     def all_gather(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
         if self.world_size <= 1:
             return x
+        if dim == 0:
+            return int8_all_gather_dim0(self.base, x)
         return self.base.all_gather(x, dim=dim)
 
     def reduce_scatter(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:

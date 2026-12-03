@@ -20,6 +20,8 @@ the final TP-side reduction. Callers must pass equal token counts on each DP
 rank.
 """
 
+import os
+
 import torch
 import torch.distributed._functional_collectives as funcol
 from vllm.distributed.device_communicators.base_device_communicator import (
@@ -51,6 +53,16 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             return input_
         if dim < 0:
             dim += input_.dim()
+        if (
+            dim != 0
+            and os.environ.get("TPU_NATIVE_DIM_COLLECTIVES", "1") != "0"
+            and input_.ndim >= 2
+            and input_.shape[0]
+            >= int(os.environ.get("TPU_NATIVE_DIM_COLLECTIVES_MIN_TOKENS", "512") or "512")
+        ):
+            tpu_ops = getattr(getattr(torch, "tpu", None), "ops", None)
+            if tpu_ops is not None and hasattr(tpu_ops, "all_gather_dim"):
+                return tpu_ops.all_gather_dim(input_.contiguous(), dim, self.device_group)
         out = funcol.all_gather_single(input_.contiguous(), 0, self.device_group)
         if isinstance(out, funcol.AsyncCollectiveTensor):
             out = out.wait()
@@ -72,6 +84,18 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             return input_
         if dim < 0:
             dim += input_.dim()
+        if (
+            dim != 0
+            and os.environ.get("TPU_NATIVE_DIM_COLLECTIVES", "1") != "0"
+            and input_.ndim >= 2
+            and input_.shape[0]
+            >= int(os.environ.get("TPU_NATIVE_DIM_COLLECTIVES_MIN_TOKENS", "512") or "512")
+        ):
+            tpu_ops = getattr(getattr(torch, "tpu", None), "ops", None)
+            if tpu_ops is not None and hasattr(tpu_ops, "reduce_scatter_dim"):
+                return tpu_ops.reduce_scatter_dim(
+                    input_.contiguous(), dim, self.device_group, reduce_op="sum"
+                )
         input_tensor = input_.movedim(0, dim).contiguous()
         out = funcol.reduce_scatter_single(
             input_tensor, "sum", 0, self.device_group
