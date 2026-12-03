@@ -86,7 +86,7 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             dim += input_.dim()
         if (
             dim != 0
-            and os.environ.get("TPU_NATIVE_DIM_COLLECTIVES", "1") != "0"
+            and os.environ.get("TPU_NATIVE_DIM_REDUCE_SCATTER", "0") == "1"
             and input_.ndim >= 2
             and input_.shape[0]
             >= int(os.environ.get("TPU_NATIVE_DIM_COLLECTIVES_MIN_TOKENS", "512") or "512")
