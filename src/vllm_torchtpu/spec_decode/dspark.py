@@ -87,6 +87,9 @@ class DSparkProposer(DFlashProposer):
         # this. Set by load_model once the checkpoint's heads are known.
         self.use_confidence_head = False
         self._draft_confidences: DraftConfidences | None = None
+        # Optional `(v_start, v_end)` vocab slice for TP-sharded Markov greedy
+        # argmax; resolved once in load_model() outside torch.compile.
+        self._tp_sharded_markov_span: tuple[int, int] | None = None
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -152,6 +155,66 @@ class DSparkProposer(DFlashProposer):
                     "every draft.",
                     type(self.draft_model).__name__,
                 )
+        self._tp_sharded_markov_span = self._detect_tp_sharded_markov_span()
+        if self._tp_sharded_markov_span is not None:
+            logger.info(
+                "DSpark: enabled TP-sharded Markov greedy argmax (vocab shard [%d:%d]).",
+                self._tp_sharded_markov_span[0],
+                self._tp_sharded_markov_span[1],
+            )
+
+    def _detect_tp_sharded_markov_span(self) -> tuple[int, int] | None:
+        """Return `(v_start, v_end)` when draft lm_head is TP-sharded without
+        vocab padding and markov_w2 is a replicated dense weight we can slice
+        locally per TP rank (1/TP HBM read & FLOPs, no full-vocab all-gather)."""
+        if (
+            os.environ.get("TPU_DSPARK_TP_SHARDED_MARKOV", "1") == "0"
+            or self._draft_replicated
+            or self.draft_model is None
+        ):
+            return None
+        lm_head = getattr(self.draft_model, "lm_head", None)
+        lp = getattr(self.draft_model, "logits_processor", None)
+        self_model = getattr(self.draft_model, "model", None)
+        markov_head = (
+            getattr(self_model, "markov_head", None) if self_model is not None else None
+        )
+        markov_w2 = (
+            getattr(markov_head, "markov_w2", None)
+            if markov_head is not None
+            else None
+        )
+        w2_weight = getattr(markov_w2, "weight", None) if markov_w2 is not None else None
+        shard_indices = (
+            getattr(lm_head, "shard_indices", None) if lm_head is not None else None
+        )
+        if (
+            lm_head is None
+            or getattr(lm_head, "tp_size", 1) <= 1
+            or getattr(lm_head, "bias", None) is not None
+            or lp is None
+            or getattr(lp, "scale", 1.0) != 1.0
+            or getattr(lp, "soft_cap", None) is not None
+            or getattr(lp, "org_vocab_size", 0) != getattr(lp, "vocab_size", -1)
+            or not hasattr(lp, "_apply_head")
+            or shard_indices is None
+            or shard_indices.num_org_elements != shard_indices.num_elements_padded
+            or markov_w2 is None
+            or getattr(markov_w2, "tp_size", 1) != 1
+            or getattr(markov_w2, "bias", None) is not None
+            or not isinstance(w2_weight, torch.Tensor)
+            or w2_weight.ndim != 2
+            or getattr(markov_w2, WEIGHT_FLIPPED_ATTR, False)
+            or hasattr(markov_w2, "weight_scale")
+            or hasattr(markov_w2, "weight_scale_inv")
+            or w2_weight.shape[0] != getattr(lp, "org_vocab_size", -1)
+        ):
+            return None
+        v_start = int(shard_indices.org_vocab_start_index)
+        v_end = int(shard_indices.org_vocab_end_index)
+        if not (0 <= v_start < v_end <= w2_weight.shape[0]):
+            return None
+        return (v_start, v_end)
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
@@ -208,60 +271,18 @@ class DSparkProposer(DFlashProposer):
         markov_embeds = []
         sample_start = 0 if self.sample_from_anchor else 1
 
-        # TP-sharded greedy Markov argmax fast path: keep lm_head logits
-        # sharded across TP ranks, project markov_embed against only this
-        # rank's slice of the replicated markov_w2 weight (1/TP HBM read &
-        # FLOPs), and all-gather only [2, B] (local_max_val, global_id) per
-        # step instead of gathering full [B*K, V] logits and running full-vocab
-        # Markov bias on every rank.
-        lm_head = getattr(self.draft_model, "lm_head", None)
-        lp = getattr(self.draft_model, "logits_processor", None)
-        self_model = getattr(self.draft_model, "model", None)
-        markov_head = (
-            getattr(self_model, "markov_head", None) if self_model is not None else None
-        )
-        markov_w2 = (
-            getattr(markov_head, "markov_w2", None)
-            if markov_head is not None
-            else None
-        )
-        w2_weight = getattr(markov_w2, "weight", None) if markov_w2 is not None else None
-        shard_indices = getattr(lm_head, "shard_indices", None) if lm_head is not None else None
-        use_tp_sharded_markov = (
-            os.environ.get("TPU_DSPARK_TP_SHARDED_MARKOV", "1") != "0"
-            and not self._draft_replicated
-            and lm_head is not None
-            and getattr(lm_head, "tp_size", 1) > 1
-            and getattr(lm_head, "bias", None) is None
-            and lp is not None
-            and getattr(lp, "scale", 1.0) == 1.0
-            and getattr(lp, "soft_cap", None) is None
-            and getattr(lp, "org_vocab_size", 0) == getattr(lp, "vocab_size", -1)
-            and hasattr(lp, "_apply_head")
-            and shard_indices is not None
-            and shard_indices.num_org_elements == shard_indices.num_elements
-            and markov_w2 is not None
-            and getattr(markov_w2, "tp_size", 1) == 1
-            and getattr(markov_w2, "bias", None) is None
-            and isinstance(w2_weight, torch.Tensor)
-            and w2_weight.ndim == 2
-            and not getattr(markov_w2, WEIGHT_FLIPPED_ATTR, False)
-            and not hasattr(markov_w2, "weight_scale")
-            and not hasattr(markov_w2, "weight_scale_inv")
-            and w2_weight.shape[0] == getattr(lp, "org_vocab_size", -1)
-            and int(shard_indices.org_vocab_end_index) <= w2_weight.shape[0]
-        )
-
-        if use_tp_sharded_markov:
-            assert lm_head is not None and lp is not None
-            assert w2_weight is not None and shard_indices is not None
+        # TP-sharded greedy Markov argmax fast path (resolved once in load_model).
+        if self._tp_sharded_markov_span is not None:
+            v_start, v_end = self._tp_sharded_markov_span
+            lm_head = self.draft_model.lm_head
+            lp = self.draft_model.logits_processor
+            w2_shard = self.draft_model.model.markov_head.markov_w2.weight[
+                v_start:v_end
+            ]
             local_logits = lp._apply_head(lm_head, valid_hidden, None)
             local_logits_3d = local_logits.view(
                 padded_num_reqs, block_size, local_logits.shape[-1]
             )
-            v_start = int(shard_indices.org_vocab_start_index)
-            v_end = int(shard_indices.org_vocab_end_index)
-            w2_shard = w2_weight[v_start:v_end]
             tp_group = get_tp_group()
             for i in range(sample_start, block_size):
                 markov_embed = self.draft_model.markov_embed(prev)
