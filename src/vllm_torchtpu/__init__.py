@@ -250,6 +250,56 @@ def _patch_vllm_swa_admission_cap() -> None:
     )
 
 
+def _patch_vllm_swa_truncate_computed_blocks() -> None:
+    """Allow lagging ``SlidingWindowSpec`` groups in ``truncate_computed_blocks``.
+
+    Under divergent local hybrid prefix hits (``supports_divergent_local_hybrid_hits``)
+    when ``partial_tail > 0`` and an external Stage-3 Raiden hit supplies both
+    Mamba state and DSpark SWA pages whole, ``SlidingWindowSpec`` groups can hold
+    fewer local cached blocks than ``block_aligned_local // block_size`` (just
+    like ``MambaSpec``). Clamp ``num_blocks`` to ``len(group_blocks)`` for both.
+    """
+    from functools import wraps
+
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec
+
+    original = KVCacheManager.truncate_computed_blocks
+    if getattr(original, "_tpu_swa_truncate_patch", False):
+        return
+
+    @wraps(original)
+    def swa_safe_truncate_computed_blocks(
+        self, blocks, num_computed_tokens: int
+    ):
+        truncated = []
+        for group_blocks, manager, group in zip(
+            blocks.blocks,
+            self.coordinator.single_type_managers,
+            self.kv_cache_config.kv_cache_groups,
+            strict=True,
+        ):
+            if not group.kv_cache_spec.prefix_cacheable:
+                assert not group_blocks
+                truncated.append([])
+                continue
+            assert num_computed_tokens % manager.block_size == 0
+            num_blocks = num_computed_tokens // manager.block_size
+            if isinstance(group.kv_cache_spec, (MambaSpec, SlidingWindowSpec)):
+                num_blocks = min(num_blocks, len(group_blocks))
+            else:
+                assert num_blocks <= len(group_blocks)
+            truncated.append(list(group_blocks[:num_blocks]))
+        return self.create_kv_cache_blocks(tuple(truncated))
+
+    swa_safe_truncate_computed_blocks._tpu_swa_truncate_patch = True
+    KVCacheManager.truncate_computed_blocks = swa_safe_truncate_computed_blocks
+    logger.info(
+        "Applied TPU patch: allow lagging SlidingWindowSpec in "
+        "KVCacheManager.truncate_computed_blocks."
+    )
+
+
 def _patch_vllm_aot_compile_cache_key() -> None:
     """Include the TPU compiler hash, and the trace ordinal, in vLLM's outer
     AOT cache key."""
