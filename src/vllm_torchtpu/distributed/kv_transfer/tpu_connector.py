@@ -809,14 +809,14 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         self.use_raiden = use_raiden
         self._stage3_fa_group_index = 0
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
+        self._stage3_allow_kimi_dspark_swa = (
+            _is_kimi(vllm_config) and not tpu_envs.TPU_RAIDEN_EXCLUDE_DRAFT_SWA
+        )
         if use_raiden and _use_raiden_stage3_transport():
             self._stage3_transfer_groups = _stage3_transfer_groups(
                 kv_cache_config.kv_cache_groups,
                 multi_group=_use_raiden_dsv4_admission(),
-                allow_kimi_dspark_swa=(
-                    _is_kimi(vllm_config)
-                    and not tpu_envs.TPU_RAIDEN_EXCLUDE_DRAFT_SWA
-                ),
+                allow_kimi_dspark_swa=self._stage3_allow_kimi_dspark_swa,
                 exclude_draft_swa=(
                     _is_kimi(vllm_config) and bool(tpu_envs.TPU_RAIDEN_EXCLUDE_DRAFT_SWA)
                 ),
@@ -925,9 +925,12 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
                     )
             group_block_ids = None
             if len(self._stage3_transfer_groups) > 1:
-                if not _use_raiden_dsv4_admission():
-                    # Only DSv4 admission lowers per-group spans; anything
-                    # else would silently transfer the first group alone.
+                if not (
+                    _use_raiden_dsv4_admission()
+                    or self._stage3_allow_kimi_dspark_swa
+                ):
+                    # Only DSv4 and Kimi+DSpark SWA lower per-group spans;
+                    # anything else would silently transfer group 0 alone.
                     raise NotImplementedError(
                         "Stage-3 transfers a single KV cache group's pages "
                         "per request; this model has "
@@ -1973,11 +1976,10 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         # TODO: turn on prefix-aware loads for DSv4. The current path assumes
         # an `fa` pool tag, one page size, and one block table, and DSv4 has
         # none of those.
-        skip_tokens = (
-            num_tokens - external_tokens
-            if (self._stage3_prefix_aware_load_enabled and not multi_group)
-            else 0
+        allow_prefix_aware = self._stage3_prefix_aware_load_enabled and (
+            not multi_group or _is_kimi(self.vllm_config)
         )
+        skip_tokens = (num_tokens - external_tokens) if allow_prefix_aware else 0
         if skip_tokens:
             # Partial local prefix hit: pull only the suffix, and only into
             # the trailing (newly allocated) pages — the leading adopted
@@ -2000,6 +2002,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 )
                 return
             local_block_ids = local_block_ids[prefix_pages:]
+            if group_block_ids is not None:
+                group_block_ids[0] = group_block_ids[0][prefix_pages:]
         mamba_state_block_ids: list[int] | None = None
         if self._stage3_mamba_group_indices:
             mamba_block_ids: list[list[int]] = []
