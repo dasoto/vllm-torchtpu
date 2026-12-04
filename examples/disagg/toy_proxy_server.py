@@ -17,8 +17,10 @@ import asyncio
 import codecs
 import hashlib
 import itertools
+import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -505,6 +507,7 @@ async def send_request_to_prefill(
     # Must overwrite these for prefill workers.
     req_data["stream"] = False
     req_data["max_tokens"] = 1
+    req_data.pop("min_tokens", None)
     if "max_completion_tokens" in req_data:
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
@@ -544,12 +547,39 @@ async def render_completion_prompt(
     )
 
 
+_CACHED_TOKENS_RE = re.compile(
+    rb'("prompt_tokens_details"\s*:\s*\{[^}]*"cached_tokens"\s*:\s*)(?:null|\d+)'
+)
+
+
+def _extract_prefill_cached_tokens(response_json: dict) -> int | None:
+    """Return true prefill-side cached_tokens (0 on cold prefill) if present."""
+    usage = response_json.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and "cached_tokens" in details:
+        val = details.get("cached_tokens")
+        return int(val) if val is not None else 0
+    return 0
+
+
+def _rewrite_cached_tokens(chunk: bytes, prefill_cached: int) -> bytes:
+    if b"prompt_tokens_details" not in chunk:
+        return chunk
+    return _CACHED_TOKENS_RE.sub(
+        lambda m: m.group(1) + str(prefill_cached).encode("ascii"),
+        chunk,
+    )
+
+
 async def stream_from_decode(
     client_info: dict,
     endpoint: str,
     req_data: dict,
     request_id: str,
     forwarded: dict | None = None,
+    prefill_cached_tokens: int | None = None,
 ):
     """
     Asynchronously stream response from a service using a client from the pool.
@@ -573,15 +603,36 @@ async def stream_from_decode(
                     await response.aread()
                 response.raise_for_status()
                 encoder = _AsciiSafeStreamEncoder()
-                async for chunk in response.aiter_bytes():
-                    chunk = encoder.encode(chunk)
+                if prefill_cached_tokens is not None and req_data.get("stream"):
+                    async for line in response.aiter_lines():
+                        raw = (line + "\n").encode("utf-8")
+                        chunk = encoder.encode(raw)
+                        if chunk:
+                            chunk = _rewrite_cached_tokens(chunk, prefill_cached_tokens)
+                            yielded_any = True
+                            yield chunk
+                    chunk = encoder.encode(final=True)
+                    if chunk:
+                        chunk = _rewrite_cached_tokens(chunk, prefill_cached_tokens)
+                        yielded_any = True
+                        yield chunk
+                elif prefill_cached_tokens is not None:
+                    body = await response.aread()
+                    chunk = encoder.encode(body) + encoder.encode(final=True)
+                    if chunk:
+                        chunk = _rewrite_cached_tokens(chunk, prefill_cached_tokens)
+                        yielded_any = True
+                        yield chunk
+                else:
+                    async for chunk in response.aiter_bytes():
+                        chunk = encoder.encode(chunk)
+                        if chunk:
+                            yielded_any = True
+                            yield chunk
+                    chunk = encoder.encode(final=True)
                     if chunk:
                         yielded_any = True
                         yield chunk
-                chunk = encoder.encode(final=True)
-                if chunk:
-                    yielded_any = True
-                    yield chunk
             return
         except _PRE_SEND_ERRORS as e:
             # Never reached the decode server, so the KV handle minted by
@@ -653,6 +704,11 @@ async def _handle_completions(api: str, request: Request):
 
         # Extract the needed fields
         response_json = response.json()
+        prefill_cached_tokens = (
+            _extract_prefill_cached_tokens(response_json)
+            if os.getenv("PROXY_REPORT_PREFILL_CACHED_TOKENS", "0") == "1"
+            else None
+        )
         kv_transfer_params = response_json.get("kv_transfer_params", {})
         kv_uuid = kv_transfer_params.get("uuid") if kv_transfer_params else None
         kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
@@ -693,7 +749,12 @@ async def _handle_completions(api: str, request: Request):
                 )
                 first = True
                 async for chunk in stream_from_decode(
-                    decode_client_info, api, req_data, request_id, forwarded
+                    decode_client_info,
+                    api,
+                    req_data,
+                    request_id,
+                    forwarded,
+                    prefill_cached_tokens=prefill_cached_tokens,
                 ):
                     if first:
                         t_first = time.time()
