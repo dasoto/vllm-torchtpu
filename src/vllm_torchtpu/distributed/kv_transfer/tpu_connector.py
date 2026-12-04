@@ -4811,6 +4811,10 @@ class TPURaidenConnectorWorker:
                 and group_block_ids
                 and len(group_block_ids) > 1
             ):
+                from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+                    TAG_DSPARK_SWA,
+                )
+
                 swa_live_bytes = self._stage3_kimi_swa_geometry[0]
                 swa_page_tokens = self._stage3_kimi_swa_page_tokens or page_tokens
                 swa_skipped = _stage3_skipped_window_pages(
@@ -4834,9 +4838,11 @@ class TPURaidenConnectorWorker:
                 )
                 pool_spans.append(
                     PoolSpanRegistration(
-                        tag=rpm.TAG_DSPARK_SWA,
+                        tag=TAG_DSPARK_SWA,
                         block_ids=swa_ids,
                         spans=swa_spans,
+                        declared_bytes=len(swa_ids) * swa_live_bytes,
+                        dst_space_version=1,
                     )
                 )
             if self._stage3_kimi:
@@ -6019,6 +6025,10 @@ class TPURaidenConnectorWorker:
             and getattr(req_meta, "group_block_ids", None)
             and len(req_meta.group_block_ids) > 1
         ):
+            from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+                TAG_DSPARK_SWA,
+            )
+
             swa_page_tokens = self._stage3_kimi_swa_page_tokens or int(
                 self.vllm_config.cache_config.block_size
             )
@@ -6030,7 +6040,7 @@ class TPURaidenConnectorWorker:
             swa_blocks = [
                 int(b) for b in req_meta.group_block_ids[1][swa_skipped:]
             ]
-            transfer_tags.append(rpm.TAG_DSPARK_SWA)
+            transfer_tags.append(TAG_DSPARK_SWA)
             dst_blocks.extend(swa_blocks)
             dst_counts.append(len(swa_blocks))
         mamba_state_block_ids = getattr(req_meta, "mamba_state_block_ids", None)
