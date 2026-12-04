@@ -923,6 +923,11 @@ class DFlashProposer:
                             sync=True,
                         )
 
+                # PD prefill producers only update draft context KV via
+                # prepare_prefill_handoff() and never run draft forward.
+                if getattr(runner, "_is_dspark_pd_producer", False):
+                    continue
+
                 # Context-KV updates allow short chunks;
                 # draft forward needs a full block.
                 if num_tokens not in draft_buckets:

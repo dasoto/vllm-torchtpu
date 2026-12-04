@@ -7944,6 +7944,14 @@ class TPUModelRunner(GPUModelRunner):
                 # drafter, and a stage that raised first would leave the
                 # others waiting at the warmup's hand-off barrier.
                 self._check_draft_buckets()
+            elif self._is_dspark_pd_producer:
+                if self._is_async_drafter:
+                    self._async_drafter.precompile()
+                logger.info(
+                    "Skipping rejection sampler, spec logprobs, and "
+                    "decode/verify warmup for DSpark PD prefill producer"
+                )
+                self._warmup_mtp_prefill()
             elif self._is_async_drafter:
                 self._async_drafter.precompile()
                 self._precompile_rejection_sampler()
@@ -8053,12 +8061,10 @@ class TPUModelRunner(GPUModelRunner):
         block_ids_per_group = []
         max_nblk = 0
         for group in self.kv_cache_config.kv_cache_groups:
-            group_block_size = int(group.kv_cache_spec.block_size)
-            group_num_blocks = min(
-                cdiv(max_pos, group_block_size),
-                cdiv(self.max_model_len, group_block_size),
+            group_num_blocks = group.kv_cache_spec.max_num_blocks_per_req(
+                self.vllm_config, max_pos
             )
-            block_ids_per_group.append(list(range(top - group_num_blocks, top)))
+            block_ids_per_group.append(list(range(1, 1 + group_num_blocks)))
             max_nblk = max(max_nblk, group_num_blocks)
         if top <= max_nblk + 1:
             raise RuntimeError(

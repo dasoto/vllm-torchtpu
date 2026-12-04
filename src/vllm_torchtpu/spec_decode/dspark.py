@@ -615,7 +615,9 @@ class DSparkProposer(DFlashProposer):
     @torch.no_grad()
     def precompile(self) -> None:
         super().precompile()
-        if not self.can_probabilistic_draft():
+        if not self.can_probabilistic_draft() or getattr(
+            self.runner, "_is_dspark_pd_producer", False
+        ):
             return
         runner = self.runner
         block_size = self.block_size
