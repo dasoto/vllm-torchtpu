@@ -31,6 +31,7 @@ from vllm_torchtpu import envs as tpu_envs
 
 from .pool_manifest import (
     TAG_DSA_IDX,
+    TAG_DSPARK_SWA,
     TAG_FA,
     TAG_GDN_CONV,
     TAG_GDN_SSM,
@@ -238,8 +239,8 @@ def measured_kimi_k3_layout_fingerprint(
         raise ValueError("state_fragment_heads must be positive")
     if state_fragments <= 0:
         raise ValueError("state_fragments must be positive")
-    if not any(pool.tag == TAG_FA for pool in manifest.pools):
-        raise ValueError("Kimi layout fingerprint requires an FA pool")
+    if not any(pool.tag in (TAG_FA, TAG_MLA_NOPE) for pool in manifest.pools):
+        raise ValueError("Kimi layout fingerprint requires an FA or mla.nope pool")
     version = package_version or importlib.metadata.version
     payload: dict[str, Any] = {
         "schema": KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA,
@@ -371,11 +372,53 @@ def _measure_packed_row_layouts(
     # identically to the destination holding every layer.
     per_tag: dict[str, Any] = {}
     shape_by_tag: dict[str, tuple[int, ...]] = {}
+    has_mla_nope = any(class_tag(p.tag) == TAG_MLA_NOPE for p in manifest.pools)
     for pool in manifest.pools:
         tag = class_tag(pool.tag)
         tensor = manifest.storages[pool.storage_index]
         shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
         word_rows = len(shape) == 3 and int(tensor.element_size()) == 4
+        if tag == TAG_DSPARK_SWA:
+            if len(shape) < 3:
+                raise RuntimeError(
+                    f"admitted {pool.tag} storage must have rank >= 3: shape={shape}"
+                )
+            known = shape_by_tag.setdefault(tag, shape)
+            if known != shape:
+                raise RuntimeError(
+                    f"admitted {pool.tag} storages disagree on shape: {known} vs {shape}"
+                )
+            layout = getter(tensor)
+            if layout is None:
+                raise RuntimeError(
+                    f"admitted {pool.tag} storage has no materialized TPU layout"
+                )
+            raw_minor_to_major, raw_tiles, _ = layout
+            minor_to_major = tuple(int(dim) for dim in raw_minor_to_major)
+            tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
+            element_bits = 8 * int(tensor.element_size())
+            measured = per_tag.setdefault(
+                tag,
+                {
+                    "shape": list(shape[1:]),
+                    "block_stride_bytes": int(pool.block_stride_bytes),
+                    "minor_to_major": list(minor_to_major),
+                    "tiles": [list(tile) for tile in tiles],
+                    "element_size_in_bits": element_bits,
+                },
+            )
+            if (
+                measured["shape"] != list(shape[1:])
+                or measured["block_stride_bytes"] != int(pool.block_stride_bytes)
+                or measured["minor_to_major"] != list(minor_to_major)
+                or measured["tiles"] != [list(tile) for tile in tiles]
+                or measured["element_size_in_bits"] != element_bits
+            ):
+                raise RuntimeError(
+                    f"admitted {pool.tag} storages disagree on physical layout: "
+                    f"{measured} vs shape={shape[1:]}, stride={pool.block_stride_bytes}"
+                )
+            continue
         if len(shape) != 4 and not word_rows:
             raise RuntimeError(
                 f"admitted {pool.tag} storage must be rank-4: shape={shape}"
@@ -399,8 +442,12 @@ def _measure_packed_row_layouts(
         rows, width = shape[1], shape[-1]
         packing = 1 if word_rows else shape[2]
         if page_tokens is not None:
-            if tag == TAG_MLA_NOPE:
+            if tag == TAG_MLA_NOPE or (
+                has_mla_nope and tag in (TAG_GDN_CONV, TAG_GDN_SSM, TAG_DSPARK_SWA)
+            ):
                 page_rows_tokens = rows
+            elif tag == TAG_DSA_IDX and rows == 33 and width == page_tokens:
+                page_rows_tokens = width
             elif word_rows and tag == TAG_MLA_ROPE:
                 page_rows_tokens = rows * (page_tokens // rows) if rows else 0
             else:

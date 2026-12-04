@@ -214,7 +214,20 @@ from vllm_torchtpu.spec_decode.adaptive_verification import (
     StepCostTable,
 )
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
-from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+from vllm_torchtpu.spec_decode.dspark import DraftProbs, DSparkProposer
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _gather_draft_probs(
+    prob_bank: torch.Tensor,
+    src_rows: torch.Tensor,
+    group_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Gather ``[padded_logits_length, vocab_size]`` draft probabilities from
+    the fixed-shape ``[bank_rows, K, vocab_size]`` bank."""
+    safe_rows = src_rows.clamp(0, prob_bank.shape[0] - 1).to(torch.int64)
+    safe_groups = group_indices.clamp(0, prob_bank.shape[1] - 1).to(torch.int64)
+    return prob_bank[safe_rows, safe_groups]
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
@@ -1210,10 +1223,23 @@ class TPUModelRunner(GPUModelRunner):
 
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
+        def _has_raiden_disagg_connector(cfg) -> bool:
+            if cfg is None:
+                return False
+            if cfg.kv_connector == "TPURaidenConnector":
+                return True
+            if cfg.kv_connector in ("TPUMultiConnector", "MultiConnector"):
+                extra = getattr(cfg, "kv_connector_extra_config", None) or {}
+                return any(
+                    isinstance(c, dict) and c.get("kv_connector") == "TPURaidenConnector"
+                    for c in extra.get("connectors", ())
+                )
+            return False
+
         # The producer populates draft context KV without generating proposals.
         self._is_dspark_pd_producer = bool(
             transfer_config is not None
-            and transfer_config.kv_connector == "TPURaidenConnector"
+            and _has_raiden_disagg_connector(transfer_config)
             and transfer_config.is_kv_producer
             and speculative_config is not None
             and speculative_config.method == "dspark"
@@ -5489,6 +5515,7 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens: bool = False,
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
+        prev_draft_probs: DraftProbs | None = None,
     ) -> torch.Tensor:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
@@ -5612,6 +5639,7 @@ class TPUModelRunner(GPUModelRunner):
         temperatures = top_k = top_p = recover_u = None
         topk_candidates = 0
         apply_topk_topp = True
+        draft_probs: torch.Tensor | None = None
         if do_sampling:
             assert params is not None and target_logits is not None
             temperatures = params.temperatures[md.segment_ids]
@@ -5622,6 +5650,33 @@ class TPUModelRunner(GPUModelRunner):
             recover_u = torch.rand_like(
                 target_logits, dtype=torch.float32, generator=sampling_generator
             )
+            if prev_draft_probs is not None:
+                req_ids_chunk = self.input_batch.req_ids[cur_start_idx:cur_end_idx]
+                row_map = prev_draft_probs.req_id_to_row
+                temps_cpu = self.input_batch.temperature_cpu_tensor
+                all_covered = True
+                for r, rid in enumerate(req_ids_chunk):
+                    if int(md.draft_lengths_cpu[r]) > 0:
+                        if float(temps_cpu[cur_start_idx + r]) > 0.0 and rid not in row_map:
+                            all_covered = False
+                            break
+                if all_covered:
+                    padded_logits_length = int(md.group_indices.shape[0])
+                    draft_lengths_active = md.draft_lengths_cpu[: len(req_ids_chunk)]
+                    src_req_indices = np.array(
+                        [row_map.get(rid, 0) for rid in req_ids_chunk],
+                        dtype=np.int32,
+                    )
+                    src_rows_valid = np.repeat(src_req_indices, draft_lengths_active)
+                    padded_src_rows = np.zeros(padded_logits_length, dtype=np.int32)
+                    n_valid = min(src_rows_valid.shape[0], padded_logits_length)
+                    padded_src_rows[:n_valid] = src_rows_valid[:n_valid]
+                    src_rows_tpu = torch.from_numpy(padded_src_rows).to(
+                        self.device, non_blocking=True
+                    )
+                    draft_probs = _gather_draft_probs(
+                        prev_draft_probs.bank, src_rows_tpu, md.group_indices
+                    )
         next_tokens = self.rejection_sampler(
             draft_token_ids=draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -5639,6 +5694,7 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates=topk_candidates,
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
+            draft_probs=draft_probs,
         )
         for proc in processors:
             proc.finish(next_tokens)
@@ -5754,6 +5810,11 @@ class TPUModelRunner(GPUModelRunner):
         elif is_spec_step:
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
+            prev_draft_probs = (
+                self.drafter.take_draft_probs()
+                if isinstance(self.drafter, DSparkProposer)
+                else None
+            )
             for logits, num_reqs, md, mamba_indices, boundary_plan in zip(
                 state.logits_list,
                 state.num_reqs_list,
@@ -5783,6 +5844,7 @@ class TPUModelRunner(GPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             spec_processors,
+                            prev_draft_probs=prev_draft_probs,
                         )
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
@@ -5856,7 +5918,11 @@ class TPUModelRunner(GPUModelRunner):
                     self._update_mamba_slot_read_offsets(mamba_indices, None, num_reqs)
                 self._update_num_xla_graphs("spec_step")
                 cur_start_idx = cur_end_idx
+            prev_draft_probs = None
         else:
+            if isinstance(self.drafter, DSparkProposer):
+                # Discard any stale probabilistic draft bank after a non-spec step.
+                self.drafter.take_draft_probs()
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
             for logits, num_reqs, mamba_indices in zip(
@@ -7531,6 +7597,16 @@ class TPUModelRunner(GPUModelRunner):
                     break
         pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
         with self._precompile_timed("rejection_sampler"):
+            prob_draft_enabled = isinstance(
+                self.drafter, DSparkProposer
+            ) and self.drafter.can_probabilistic_draft()
+            warm_prob_bank: torch.Tensor | None = None
+            if prob_draft_enabled:
+                assert isinstance(self.drafter, DSparkProposer)
+                warm_prob_bank = torch.zeros(
+                    (self.drafter._prob_bank_rows(), k, self.vocab_size),
+                    dtype=torch.float32,
+                ).to(self.device)
             # padded_logits_length-shaped inputs, rebuilt when the length
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
             # byte-identical.
@@ -7631,6 +7707,32 @@ class TPUModelRunner(GPUModelRunner):
                         apply_topk_topp=apply_topk_topp,
                     )
                     synchronize_tensors(out)
+                    if warm_prob_bank is not None:
+                        warm_src_rows = torch.zeros(
+                            num_tokens, dtype=torch.int32
+                        ).to(self.device)
+                        warm_draft_probs = _gather_draft_probs(
+                            warm_prob_bank, warm_src_rows, group_indices
+                        )
+                        out_prob = self.rejection_sampler(
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            target_logits=target_logits_ng,
+                            bonus_token_ids=bonus_token_ids,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            temperatures=warm_temps,
+                            top_k=warm_top_k,
+                            top_p=warm_top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            do_sampling=True,
+                            topk_candidates=topk_candidates,
+                            apply_topk_topp=apply_topk_topp,
+                            draft_probs=warm_draft_probs,
+                        )
+                        synchronize_tensors(out_prob)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,

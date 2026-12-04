@@ -63,6 +63,7 @@ from vllm_torchtpu.gdn_pool_layout import (
 
 from .tags import (
     TAG_DSA_IDX,
+    TAG_DSPARK_SWA,
     TAG_DSV4_CSA_NOPE,
     TAG_DSV4_CSA_ROPE,
     TAG_DSV4_HCA,
@@ -86,6 +87,7 @@ if TYPE_CHECKING:
 
 BINDING_PRIVATE_TYPED = "private_typed"
 BINDING_ALIASED_RAW = "aliased_raw"
+BINDING_MIXED = "mixed"
 
 
 class DeadStorageError(RuntimeError):
@@ -664,8 +666,10 @@ def _pooled_kda_regions(
             f"state={layout.required_bytes}, "
             f"page={page_bytes}"
         )
-    if str(ssm_dtype) != "torch.float32" or row_bytes % 4:
-        raise ManifestError("KDA transfer requires f32 SSM and word-aligned pool rows")
+    if str(ssm_dtype) not in ("torch.float32", "torch.bfloat16") or row_bytes % 4:
+        raise ManifestError(
+            "KDA transfer requires f32/bf16 SSM and word-aligned pool rows"
+        )
     return {
         TAG_GDN_SSM: (
             0,
@@ -729,7 +733,10 @@ class _StorageTable:
 
 
 def _binding_for(
-    typed_tensors: Sequence[tuple[str, Any]], raw_tensors: Sequence[Any]
+    typed_tensors: Sequence[tuple[str, Any]],
+    raw_tensors: Sequence[Any],
+    *,
+    allow_mixed: bool = False,
 ) -> tuple[str, dict[int, int]]:
     """Returns (binding, {typed position -> raw index}) after consistency
     checks."""
@@ -742,6 +749,8 @@ def _binding_for(
         return BINDING_PRIVATE_TYPED, {}
     if len(raw_index_by_pos) == len(typed_tensors):
         return BINDING_ALIASED_RAW, raw_index_by_pos
+    if allow_mixed:
+        return BINDING_MIXED, raw_index_by_pos
     aliased = [typed_tensors[pos][0] for pos in sorted(raw_index_by_pos)]
     private = [
         name
@@ -993,15 +1002,167 @@ def build_kimi_k3_pool_manifest(
     kv_cache_groups: Sequence[Any],
     raw_tensors: Sequence[Any],
     mamba_group_ordinal_by_layer: Mapping[str, int] | None = None,
+    exclude_layers: set[str] | frozenset[str] | None = None,
+    dspark_swa_layers: set[str] | frozenset[str] | None = None,
 ) -> PoolManifest:
-    """Describe K3's packed MLA/KDA rows using the shared hybrid pool tags.
-
-    Only the layout differs from Qwen: storage binding, pool admission and
-    Stage-3 transfers all use the same model-independent machinery.
-    """
+    """Describe Kimi-K3 (FA+KDA) and Kimi-K3.1 (folded DSA MLA+KDA, optional
+    DSpark SWA) pools."""
     entries: list[tuple[Any, PoolEntry]] = []
+    excluded = exclude_layers or frozenset()
+    dspark_swa = dspark_swa_layers or frozenset()
+    has_folded_dsa = any(
+        layer_name not in excluded
+        and isinstance(cache, (list, tuple))
+        and len(cache) == 2
+        for layer_name, cache in named_kv_caches.items()
+    )
+    dsa_block_size: int | None = None
+    if has_folded_dsa:
+        for layer_name, cache in named_kv_caches.items():
+            if layer_name not in excluded and isinstance(cache, (list, tuple)) and len(cache) == 2:
+                spec = _group_spec_for_layer(kv_cache_groups, layer_name)
+                if getattr(spec, "block_size", None) is not None:
+                    dsa_block_size = int(spec.block_size)
+                    break
+
+    def _append_dsa_entry(
+        tag: str, layer_name: str, tensor: Any, expected_block_tokens: int | None
+    ) -> None:
+        nbytes = _nbytes(tensor)
+        shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
+        itemsize = _element_size(tensor)
+        dtype_tag = _dtype_tag(tensor)
+        if len(shape) == 4:
+            num_blocks, rows, packing, width = shape
+            tokens_per_row = packing
+        elif (
+            len(shape) == 3
+            and itemsize == 4
+            and tag in (TAG_MLA_NOPE, TAG_MLA_ROPE)
+        ):
+            num_blocks, rows, width = shape
+            packing = 1
+            tokens_per_row = (
+                (expected_block_tokens // rows)
+                if (expected_block_tokens and rows > 0)
+                else 0
+            )
+        else:
+            raise ManifestError(
+                f"Kimi-K3.1 DSA cache {layer_name} ({tag}) must be 4D packed "
+                f"[blocks, rows, packing, width] (or 3D uint32 MLA), got {dtype_tag} {shape}"
+            )
+        if min(shape) <= 0 or nbytes % num_blocks != 0 or packing * itemsize != 4:
+            raise ManifestError(
+                f"Kimi-K3.1 DSA cache {layer_name} ({tag}) has invalid packed-row geometry: "
+                f"{dtype_tag} {shape}"
+            )
+        if expected_block_tokens is not None:
+            if tag == TAG_MLA_NOPE:
+                if rows != expected_block_tokens:
+                    raise ManifestError(
+                        f"Kimi-K3.1 nope cache {layer_name} rows {rows} != "
+                        f"block_size {expected_block_tokens}"
+                    )
+            elif tag == TAG_DSA_IDX:
+                is_sal = rows == DSV4_IDX_SAL_ROWS and width == expected_block_tokens
+                if not is_sal and rows * tokens_per_row != expected_block_tokens:
+                    raise ManifestError(
+                        f"Kimi-K3.1 {tag} cache {layer_name} neither HAS "
+                        f"({rows}*{tokens_per_row}) nor SAL (rows={rows}, width={width}) "
+                        f"matches block_size {expected_block_tokens}"
+                    )
+            elif rows * tokens_per_row != expected_block_tokens:
+                raise ManifestError(
+                    f"Kimi-K3.1 {tag} cache {layer_name} rows*packing "
+                    f"{rows}*{tokens_per_row} != block_size {expected_block_tokens}"
+                )
+        row_bytes = packing * width * itemsize
+        live_stride = nbytes // num_blocks
+        if live_stride != rows * row_bytes:
+            raise ManifestError(
+                f"Kimi-K3.1 {tag} cache {layer_name} block stride {live_stride} != "
+                f"{rows}*{row_bytes}"
+            )
+        entries.append(
+            (
+                tensor,
+                PoolEntry(
+                    tag=tag,
+                    layer_name=layer_name,
+                    storage_index=-1,
+                    base_offset_bytes=0,
+                    block_stride_bytes=live_stride,
+                    num_blocks=num_blocks,
+                    regions=_glm_row_region(tag, row_bytes=row_bytes, num_rows=rows),
+                    dtype_tag=dtype_tag,
+                ),
+            )
+        )
+
+    def _append_dspark_swa_entry(layer_name: str, tensor: Any) -> None:
+        nbytes = _nbytes(tensor)
+        shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
+        dtype_tag = _dtype_tag(tensor)
+        if len(shape) < 3 or min(shape) <= 0:
+            raise ManifestError(
+                f"Kimi-K3.1 DSpark SWA cache {layer_name} has invalid shape {shape}"
+            )
+        num_blocks = shape[0]
+        if nbytes % num_blocks != 0:
+            raise ManifestError(
+                f"Kimi-K3.1 DSpark SWA cache {layer_name} nbytes {nbytes} not "
+                f"divisible by num_blocks {num_blocks}"
+            )
+        live_stride = nbytes // num_blocks
+        rows = shape[1]
+        if live_stride % rows != 0:
+            raise ManifestError(
+                f"Kimi-K3.1 DSpark SWA cache {layer_name} stride {live_stride} "
+                f"not divisible by rows {rows}"
+            )
+        row_bytes = live_stride // rows
+        entries.append(
+            (
+                tensor,
+                PoolEntry(
+                    tag=TAG_DSPARK_SWA,
+                    layer_name=layer_name,
+                    storage_index=-1,
+                    base_offset_bytes=0,
+                    block_stride_bytes=live_stride,
+                    num_blocks=num_blocks,
+                    regions=(RegionSpec("dspark_swa_rows", 0, row_bytes, row_bytes, rows),),
+                    dtype_tag=dtype_tag,
+                ),
+            )
+        )
+
     for layer_name in _ordered_layers(named_kv_caches):
+        if layer_name in excluded:
+            continue
         cache = named_kv_caches[layer_name]
+        if layer_name in dspark_swa:
+            tensor = cache[0] if isinstance(cache, (list, tuple)) else cache
+            _append_dspark_swa_entry(layer_name, tensor)
+            continue
+        if isinstance(cache, (list, tuple)) and len(cache) == 2:
+            nope, rope = cache
+            spec = _group_spec_for_layer(kv_cache_groups, layer_name)
+            declared_block_size = getattr(spec, "block_size", None)
+            expected_tok = (
+                int(declared_block_size) if declared_block_size is not None else None
+            )
+            _append_dsa_entry(TAG_MLA_NOPE, layer_name, nope, expected_tok)
+            _append_dsa_entry(TAG_MLA_ROPE, layer_name, rope, expected_tok)
+            continue
+        if (
+            has_folded_dsa
+            and not isinstance(cache, (list, tuple))
+            and _dtype_tag(cache) == "uint8"
+        ):
+            _append_dsa_entry(TAG_DSA_IDX, layer_name, cache, dsa_block_size)
+            continue
         is_state = isinstance(cache, (list, tuple))
         if is_state and len(cache) != 1:
             raise ManifestError(
@@ -1011,24 +1172,23 @@ def build_kimi_k3_pool_manifest(
         tensor = cache[0] if is_state else cache
         shape = tuple(int(dim) for dim in tensor.shape)
         spec = _group_spec_for_layer(kv_cache_groups, layer_name)
-        page_bytes = int(spec.page_size_bytes)
         dtype_tag = _dtype_tag(tensor)
-        if len(shape) != 4 or dtype_tag not in _KIMI_POOL_DTYPE_TAGS:
+        itemsize = _element_size(tensor)
+        if len(shape) == 4 and dtype_tag in _KIMI_POOL_DTYPE_TAGS:
+            num_blocks, rows, packing, width = shape
+        elif is_state and has_folded_dsa and len(shape) == 3 and itemsize == 4:
+            num_blocks, rows, width = shape
+            packing = 1
+        else:
             raise ManifestError(
                 f"Kimi cache {layer_name} must be bf16 or fp8 "
-                f"[blocks, rows, packing, width], got {dtype_tag} {shape}"
+                f"[blocks, rows, packing, width] (or 3D uint32 unified pool), got {dtype_tag} {shape}"
             )
-        num_blocks, rows, packing, width = shape
-        # The packing axis fills one 32-bit word, so a packed row is
-        # 4 * width bytes for either dtype and only its token count differs.
-        if min(shape) <= 0 or packing * _element_size(tensor) != 4:
+        if min(shape) <= 0 or packing * itemsize != 4:
             raise ManifestError(
                 f"Kimi cache {layer_name} has invalid packed-row geometry"
             )
         declared_block_size = getattr(spec, "block_size", None)
-        # Attention blocks count stored tokens. A Mamba block describes a
-        # logical sequence interval, not the row capacity of its state page.
-        # Validate state capacity through page bytes and _pooled_kda_regions.
         if (
             not is_state
             and declared_block_size is not None
@@ -1037,7 +1197,12 @@ def build_kimi_k3_pool_manifest(
             raise ManifestError(
                 f"Kimi cache {layer_name} block size does not match its rows"
             )
-        row_bytes = packing * width * _element_size(tensor)
+        row_bytes = packing * width * itemsize
+        tensor_stride = _nbytes(tensor) // num_blocks
+        if is_state and has_folded_dsa:
+            page_bytes = tensor_stride
+        else:
+            page_bytes = int(spec.page_size_bytes)
         if page_bytes != rows * row_bytes or _nbytes(tensor) != num_blocks * page_bytes:
             raise ManifestError(
                 f"Kimi cache {layer_name} page bytes {page_bytes} do not "
@@ -1072,7 +1237,7 @@ def build_kimi_k3_pool_manifest(
                     ),
                 )
             )
-    return _bind_pool_manifest(entries, raw_tensors)
+    return _bind_pool_manifest(entries, raw_tensors, allow_mixed=has_folded_dsa)
 
 
 def _pool_layer_index(
@@ -1109,18 +1274,25 @@ def _state_tag_suffix(layer_name: str, group_ordinals: Mapping[str, int] | None)
 
 
 def _bind_pool_manifest(
-    entries: Sequence[tuple[Any, PoolEntry]], raw_tensors: Sequence[Any]
+    entries: Sequence[tuple[Any, PoolEntry]],
+    raw_tensors: Sequence[Any],
+    *,
+    allow_mixed: bool = False,
 ) -> PoolManifest:
     """Resolve logical pool layouts to live storages and validate page bounds."""
     binding, raw_index_by_pos = _binding_for(
-        [(entry.layer_name, tensor) for tensor, entry in entries], raw_tensors
+        [(entry.layer_name, tensor) for tensor, entry in entries],
+        raw_tensors,
+        allow_mixed=allow_mixed,
     )
     storages = _StorageTable()
     pools = []
     for pos, (tensor, entry) in enumerate(entries):
         layer_name = entry.layer_name
         num_blocks = entry.num_blocks
-        if binding == BINDING_PRIVATE_TYPED:
+        if binding == BINDING_PRIVATE_TYPED or (
+            binding == BINDING_MIXED and pos not in raw_index_by_pos
+        ):
             storage_index = storages.index_for(tensor)
             base_offset = 0
             stride = entry.block_stride_bytes
@@ -1199,6 +1371,8 @@ def verify_storage_binding(
     manifest: PoolManifest,
     named_kv_caches: Mapping[str, Any],
     raw_tensors: Sequence[Any],
+    *,
+    exclude_layers: set[str] | frozenset[str] | None = None,
 ) -> int:
     """The dead-storage check (hard fail).
 
@@ -1209,8 +1383,11 @@ def verify_storage_binding(
 
     Returns the number of verified pool storages for logging.
     """
+    excluded = exclude_layers or frozenset()
     typed_ptrs: set[int] = set()
-    for cache in named_kv_caches.values():
+    for layer_name, cache in named_kv_caches.items():
+        if layer_name in excluded:
+            continue
         tensors = cache if isinstance(cache, (list, tuple)) else (cache,)
         for tensor in tensors:
             ptr = _storage_ptr(tensor)
@@ -1240,6 +1417,16 @@ def verify_storage_binding(
                 "pool storages do not match the typed KV cache storages: "
                 f"{missing} typed storages unreferenced, {extra} pool "
                 "storages unknown"
+            )
+    elif manifest.binding == BINDING_MIXED:
+        for ptr in typed_ptrs:
+            if ptr not in storage_ptrs and ptr not in raw_ptrs:
+                raise DeadStorageError(
+                    "mixed binding typed storage missing from manifest"
+                )
+        if not storage_ptrs <= (raw_ptrs | typed_ptrs):
+            raise DeadStorageError(
+                "mixed binding manifest references unknown storage"
             )
     else:
         if not storage_ptrs <= raw_ptrs:

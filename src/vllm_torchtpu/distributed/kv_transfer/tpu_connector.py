@@ -304,6 +304,8 @@ def _stage3_transfer_groups(
     kv_cache_groups: Sequence[Any],
     *,
     multi_group: bool,
+    allow_kimi_dspark_swa: bool = False,
+    exclude_draft_swa: bool = False,
 ) -> tuple[_Stage3TransferGroup, ...]:
     """The KV cache groups whose pages Stage 3 transfers, in group order.
 
@@ -328,12 +330,24 @@ def _stage3_transfer_groups(
         )
         for index, group in enumerate(kv_cache_groups)
         if not isinstance(group.kv_cache_spec, MambaSpec)
+        and not (
+            exclude_draft_swa
+            and _stage3_group_window_tokens(group.kv_cache_spec) is not None
+        )
     )
     if not groups:
         raise ValueError(
             "Stage-3 resharding requires at least one non-Mamba KV cache "
             f"group, got {len(tuple(kv_cache_groups))} group(s)"
         )
+    if (
+        allow_kimi_dspark_swa
+        and not multi_group
+        and len(groups) == 2
+        and groups[0].window_tokens is None
+        and groups[1].window_tokens is not None
+    ):
+        return groups
     if not multi_group and len(groups) != 1:
         raise ValueError(
             "Stage-3 Qwen3.5 resharding requires exactly one "
@@ -717,6 +731,7 @@ def _use_raiden_dsv4_admission() -> bool:
 def _is_kimi(vllm_config: VllmConfig) -> bool:
     return getattr(vllm_config.model_config, "architecture", None) in (
         "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
         "KimiLinearForCausalLM",
     )
 
@@ -798,6 +813,13 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             self._stage3_transfer_groups = _stage3_transfer_groups(
                 kv_cache_config.kv_cache_groups,
                 multi_group=_use_raiden_dsv4_admission(),
+                allow_kimi_dspark_swa=(
+                    _is_kimi(vllm_config)
+                    and not tpu_envs.TPU_RAIDEN_EXCLUDE_DRAFT_SWA
+                ),
+                exclude_draft_swa=(
+                    _is_kimi(vllm_config) and bool(tpu_envs.TPU_RAIDEN_EXCLUDE_DRAFT_SWA)
+                ),
             )
             self._stage3_fa_group_index = self._stage3_transfer_groups[
                 0
@@ -1672,7 +1694,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         # A GLM producer routes tokens to DCP ranks by the destination
         # geometry it was configured with, so a DCP engine on either side
         # needs that geometry to be this engine's own.
-        if _use_raiden_glm_admission() and (
+        if (_use_raiden_glm_admission() or _is_kimi(self.vllm_config)) and (
             dcp_size > 1 or (_as_int(params.get("dst_dcp_size")) or 1) > 1
         ):
             interleave_size = int(
@@ -1907,7 +1929,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         local_block_ids = list(grouped_block_ids[self._stage3_fa_group_index])
         multi_group = len(self._stage3_transfer_groups) > 1
         primary_page_tokens = (
-            self._stage3_transfer_groups[0].page_tokens
+            self._stage3_transfer_groups[0].page_tokens * dcp_size
             if multi_group
             else logical_block_tokens
         )
@@ -1933,7 +1955,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             group_block_ids = []
             for group in self._stage3_transfer_groups:
                 ids = list(grouped_block_ids[group.cache_group_index])
-                reason = _incomplete_pages(ids, group.page_tokens)
+                group_dcp = 1 if group.window_tokens is not None else dcp_size
+                reason = _incomplete_pages(ids, group.page_tokens * group_dcp)
                 if reason is not None:
                     self._fail_load(request, local_block_ids, reason)
                     return
@@ -2373,15 +2396,17 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         )
         cp_size = pcp_size * int(parallel_config.decode_context_parallel_size)
 
-        def _normalize(ids: Sequence[int], page_tokens: int) -> tuple[int, ...] | None:
+        def _normalize(
+            ids: Sequence[int], page_tokens: int, group_cp_size: int = cp_size
+        ) -> tuple[int, ...] | None:
             normalized = self._stage3_normalize_producer_blocks(
                 ids,
                 num_tokens=num_tokens,
                 page_tokens=page_tokens,
-                pcp_size=cp_size,
+                pcp_size=group_cp_size,
             )
             if normalized is None:
-                scheduler_block_tokens = page_tokens * cp_size
+                scheduler_block_tokens = page_tokens * group_cp_size
                 expected = (
                     num_tokens + scheduler_block_tokens - 1
                 ) // scheduler_block_tokens
@@ -2395,7 +2420,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     expected,
                     num_tokens,
                     page_tokens,
-                    cp_size,
+                    group_cp_size,
                 )
             return normalized
 
@@ -2412,7 +2437,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 )
             normalized_group_block_ids = []
             for group, ids in zip(self._stage3_transfer_groups, group_block_ids):
-                normalized = _normalize(ids, group.page_tokens)
+                group_cp = 1 if group.window_tokens is not None else cp_size
+                normalized = _normalize(ids, group.page_tokens, group_cp_size=group_cp)
                 if normalized is None:
                     return False, {}
                 normalized_group_block_ids.append(list(normalized))
@@ -2569,7 +2595,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         }
         if self._send_completion_enabled:
             params["kv_transfer_pending"] = True
-        if _use_raiden_glm_admission() and params["dst_dcp_size"] > 1:
+        if (_use_raiden_glm_admission() or _is_kimi(self.vllm_config)) and params[
+            "dst_dcp_size"
+        ] > 1:
             params["dst_interleave_size"] = _raiden_dst_interleave_tokens(
                 self.vllm_config
             )
@@ -2627,6 +2655,9 @@ class TPURaidenConnectorWorker:
         self.config = vllm_config.kv_transfer_config
         self.is_producer = self.config.is_kv_producer
         self._stage3_kimi = _is_kimi(vllm_config)
+        self._stage3_kimi_swa_geometry: tuple[int, int] | None = None
+        self._stage3_kimi_swa_page_tokens: int = 0
+        self._stage3_kimi_swa_window_tokens: int | None = None
         self._pd_send_results = (
             RaidenSendResults() if send_completion_enabled(vllm_config) else None
         )
@@ -2936,13 +2967,30 @@ class TPURaidenConnectorWorker:
                         f"draft attention layer has no layer index: {name}"
                     )
                 layer_index_by_name[name] = num_hidden_layers + index
+        kimi_excluded_layers: set[str] = set()
         if self._stage3_kimi:
             if runner.bm_pool_layout is not None:
                 raise NotImplementedError(
                     "VLLM_TPU_BLOCK_MAJOR_KV=1: the Kimi K3 pool manifest has "
                     "no block-major layout"
                 )
-            manifest = rpm.build_kimi_k3_pool_manifest(**manifest_args)
+            kimi_swa_layers: set[str] = set()
+            for group in kv_cache_groups:
+                win_toks = _stage3_group_window_tokens(group.kv_cache_spec)
+                if win_toks is not None:
+                    kimi_swa_layers.update(group.layer_names)
+                    self._stage3_kimi_swa_page_tokens = int(
+                        group.kv_cache_spec.block_size
+                    )
+                    self._stage3_kimi_swa_window_tokens = win_toks
+            if tpu_envs.TPU_RAIDEN_EXCLUDE_DRAFT_SWA and kimi_swa_layers:
+                kimi_excluded_layers = kimi_swa_layers
+                kimi_swa_layers = set()
+            manifest = rpm.build_kimi_k3_pool_manifest(
+                **manifest_args,
+                exclude_layers=kimi_excluded_layers or None,
+                dspark_swa_layers=kimi_swa_layers or None,
+            )
         else:
             assert head_geometry is not None
             gdn_geometry = rpm.GdnHeadGeometry(
@@ -2985,6 +3033,7 @@ class TPURaidenConnectorWorker:
             manifest=manifest,
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
+            exclude_layers=kimi_excluded_layers or None,
         )
         rpm.materialize_storages(manifest)
 
@@ -3026,13 +3075,32 @@ class TPURaidenConnectorWorker:
         counts = manifest.tag_counts()
         geometry = manifest.geometry_by_tag()
         if self._stage3_kimi:
-            fa_pool = next(pool for pool in manifest.pools if pool.tag == rpm.TAG_FA)
-            self._stage3_row_geometry = {
-                rpm.TAG_FA: (
-                    int(geometry[rpm.TAG_FA]["live_bytes_per_block"]),
-                    int(fa_pool.regions[0].unit_bytes),
+            attn_tags = (
+                [rpm.TAG_FA]
+                if rpm.TAG_FA in geometry
+                else [
+                    t
+                    for t in (rpm.TAG_MLA_NOPE, rpm.TAG_MLA_ROPE, rpm.TAG_DSA_IDX)
+                    if t in geometry
+                ]
+            )
+            self._stage3_row_geometry = {}
+            for _tag in attn_tags:
+                _pool = next(pool for pool in manifest.pools if pool.tag == _tag)
+                self._stage3_row_geometry[_tag] = (
+                    int(geometry[_tag]["live_bytes_per_block"]),
+                    int(_pool.regions[0].unit_bytes),
                 )
-            }
+            if rpm.TAG_DSPARK_SWA in geometry:
+                _swa_pool = next(
+                    pool for pool in manifest.pools if pool.tag == rpm.TAG_DSPARK_SWA
+                )
+                self._stage3_kimi_swa_geometry = (
+                    int(geometry[rpm.TAG_DSPARK_SWA]["live_bytes_per_block"]),
+                    int(_swa_pool.regions[0].unit_bytes),
+                )
+            else:
+                self._stage3_kimi_swa_geometry = None
 
         gdn_conv_count = sum(
             count
@@ -3064,7 +3132,8 @@ class TPURaidenConnectorWorker:
             manifest.binding,
             len(manifest.pools),
             len(manifest.storages),
-            len(manifest.pools_of_class(rpm.TAG_FA)),
+            len(manifest.pools_of_class(rpm.TAG_FA))
+            or len(manifest.pools_of_class(rpm.TAG_MLA_NOPE)),
             gdn_conv_count,
             gdn_ssm_count,
         )
@@ -3957,8 +4026,38 @@ class TPURaidenConnectorWorker:
                 f"source_parallelism={source_parallelism}, "
                 f"dst_shards={dst_shards}"
             )
+        dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+        if dcp_size > 1:
+            if dcp_size != tp_size or source_parallelism != dst_shards:
+                raise ValueError(
+                    "Kimi Stage-3 with DCP>1 requires matched TP==DCP==dst_shards: "
+                    f"tp={tp_size}, dcp={dcp_size}, src={source_parallelism}, "
+                    f"dst={dst_shards}"
+                )
+            if self.is_producer:
+                if _raiden_dst_dcp_size(self.vllm_config) != dcp_size:
+                    raise ValueError(
+                        "Kimi DCP producer requires "
+                        "destination_decode_context_parallel_size == dcp_size"
+                    )
+                if _raiden_dst_interleave_tokens(self.vllm_config) != int(
+                    parallel_config.cp_kv_cache_interleave_size
+                ):
+                    raise ValueError(
+                        "Kimi DCP producer requires "
+                        "destination_cp_kv_cache_interleave_size == "
+                        "cp_kv_cache_interleave_size"
+                    )
+            from vllm_torchtpu.distributed.dcp import get_dcp_rank
+
+            if get_dcp_rank() != self.tp_rank:
+                raise ValueError(
+                    "Kimi DCP Stage-3 requires dcp_rank == tp_rank: "
+                    f"{get_dcp_rank()} vs {self.tp_rank}"
+                )
         role = "prefill" if self.is_producer else "decode"
-        return f"tp{tp_size}dp{dp_size}_{role}"
+        dcp_tag = f"dcp{dcp_size}" if dcp_size > 1 else ""
+        return f"tp{tp_size}{dcp_tag}dp{dp_size}_{role}"
 
     def _raiden_qwen35_admission_topology(self) -> str:
         parallel_config = self.vllm_config.parallel_config
@@ -4588,6 +4687,8 @@ class TPURaidenConnectorWorker:
         one complete source fragment for each KDA state group.
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            PoolByteSpan,
+            PoolSpanRegistration,
             lower_glm_dcp_identity_spans,
             lower_glm_dcp_row_spans,
             lower_glm_row_spans,
@@ -4621,7 +4722,9 @@ class TPURaidenConnectorWorker:
         # A DCP destination (admitted for pipeline and DCP producers) shards
         # each page's tokens over its ranks.
         dst_dcp_size = (
-            _raiden_dst_dcp_size(self.vllm_config) if _use_raiden_glm_admission() else 1
+            _raiden_dst_dcp_size(self.vllm_config)
+            if (_use_raiden_glm_admission() or self._stage3_kimi)
+            else 1
         )
         dst_interleave_tokens = (
             _raiden_dst_interleave_tokens(self.vllm_config) if dst_dcp_size > 1 else 0
@@ -4632,7 +4735,9 @@ class TPURaidenConnectorWorker:
         src_dcp_size = int(
             self.vllm_config.parallel_config.decode_context_parallel_size
         )
-        dcp_source = _use_raiden_glm_admission() and src_dcp_size > 1
+        dcp_source = (
+            _use_raiden_glm_admission() or self._stage3_kimi
+        ) and src_dcp_size > 1
         for req_id, req_meta in metadata.reqs_to_send.items():
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens or 0)
@@ -4643,10 +4748,18 @@ class TPURaidenConnectorWorker:
                 raise ValueError(
                     "Stage-3 producer send metadata requires a positive expiration_time"
                 )
-            scheduler_ids = tuple(
-                int(block_id) for block_id in req_meta.local_block_ids
-            )
-            transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
+            group_block_ids = getattr(req_meta, "group_block_ids", None)
+            if (
+                self._stage3_kimi
+                and self._stage3_kimi_swa_geometry is not None
+                and group_block_ids
+            ):
+                scheduler_ids = tuple(int(block_id) for block_id in group_block_ids[0])
+            else:
+                scheduler_ids = tuple(
+                    int(block_id) for block_id in req_meta.local_block_ids
+                )
+            transfer_tags = list(tag_geometry)
             if dcp_source:
                 pool_spans = [
                     lower_glm_dcp_identity_spans(
@@ -4688,6 +4801,40 @@ class TPURaidenConnectorWorker:
                     )
                     for tag in transfer_tags
                 ]
+            if (
+                self._stage3_kimi
+                and self._stage3_kimi_swa_geometry is not None
+                and group_block_ids
+                and len(group_block_ids) > 1
+            ):
+                swa_live_bytes = self._stage3_kimi_swa_geometry[0]
+                swa_page_tokens = self._stage3_kimi_swa_page_tokens or page_tokens
+                swa_skipped = _stage3_skipped_window_pages(
+                    num_tokens=num_tokens,
+                    page_tokens=swa_page_tokens,
+                    window_tokens=self._stage3_kimi_swa_window_tokens,
+                )
+                swa_ids = tuple(
+                    int(block_id) for block_id in group_block_ids[1][swa_skipped:]
+                )
+                swa_spans = tuple(
+                    PoolByteSpan(
+                        src_block_ordinal=page,
+                        src_offset_bytes=0,
+                        dst_block_index=0,
+                        dst_offset_bytes=page * swa_live_bytes,
+                        size_bytes=swa_live_bytes,
+                        dst_unit_ordinal=transfer_rank,
+                    )
+                    for page in range(len(swa_ids))
+                )
+                pool_spans.append(
+                    PoolSpanRegistration(
+                        tag=rpm.TAG_DSPARK_SWA,
+                        block_ids=swa_ids,
+                        spans=swa_spans,
+                    )
+                )
             if self._stage3_kimi:
                 pool_spans.extend(
                     self._stage3_state_pool_spans(
@@ -5846,13 +5993,42 @@ class TPURaidenConnectorWorker:
                 dst_blocks.extend(pages)
                 dst_counts.append(len(pages))
         else:
-            if _use_raiden_glm_admission():
+            if _use_raiden_glm_admission() or self._stage3_kimi:
                 transfer_tags = list(self._stage3_row_geometry)
             else:
                 transfer_tags = self._stage3_fa_registration_tags()
-            dst_blocks = list(local_blocks) * len(transfer_tags)
-            dst_counts = [len(local_blocks)] * len(transfer_tags)
+            group_block_ids = getattr(req_meta, "group_block_ids", None)
+            if (
+                self._stage3_kimi
+                and self._stage3_kimi_swa_geometry is not None
+                and group_block_ids
+            ):
+                mla_blocks = [int(b) for b in group_block_ids[0]]
+            else:
+                mla_blocks = list(local_blocks)
+            dst_blocks = mla_blocks * len(transfer_tags)
+            dst_counts = [len(mla_blocks)] * len(transfer_tags)
         fa_tag_count = len(transfer_tags)
+        if (
+            self._stage3_kimi
+            and self._stage3_kimi_swa_geometry is not None
+            and getattr(req_meta, "group_block_ids", None)
+            and len(req_meta.group_block_ids) > 1
+        ):
+            swa_page_tokens = self._stage3_kimi_swa_page_tokens or int(
+                self.vllm_config.cache_config.block_size
+            )
+            swa_skipped = _stage3_skipped_window_pages(
+                num_tokens=num_tokens,
+                page_tokens=swa_page_tokens,
+                window_tokens=self._stage3_kimi_swa_window_tokens,
+            )
+            swa_blocks = [
+                int(b) for b in req_meta.group_block_ids[1][swa_skipped:]
+            ]
+            transfer_tags.append(rpm.TAG_DSPARK_SWA)
+            dst_blocks.extend(swa_blocks)
+            dst_counts.append(len(swa_blocks))
         mamba_state_block_ids = getattr(req_meta, "mamba_state_block_ids", None)
         if self._stage3_state_group_count:
             if (
@@ -5868,18 +6044,44 @@ class TPURaidenConnectorWorker:
                 dst_blocks.append(int(mamba_state_block_ids[ordinal]))
                 dst_counts.append(1)
         # Prefix-aware suffix pull: clip the FA global destination byte space
-        # at the locally-cached prefix; GDN state classes are not
-        # prefix-decomposable and always transfer whole (skip 0). Omit the
-        # kwarg entirely when there is no clip so skip-free requests stay
-        # byte-identical on the wire.
+        # at the locally-cached prefix; GDN state and DSpark SWA window classes
+        # are not prefix-decomposable and always transfer whole (skip 0).
         skip_tokens = int(getattr(req_meta, "skip_tokens", 0) or 0)
         fa_skip_bytes = 0
         clip_kwargs: dict[str, Any] = {}
         if skip_tokens > 0:
-            fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-            clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
-                len(transfer_tags) - fa_tag_count
+            _dcp = int(
+                self.vllm_config.parallel_config.decode_context_parallel_size or 1
             )
+            if (
+                _use_raiden_glm_admission() or self._stage3_kimi
+            ) and self._stage3_row_geometry:
+                _blk = int(self.vllm_config.cache_config.block_size)
+                _logical_blk = _blk * _dcp
+                if _dcp > 1:
+                    if skip_tokens % _logical_blk:
+                        raise ValueError(
+                            "DCP prefix skip must align to logical scheduler block"
+                        )
+                    _skip_pages = skip_tokens // _logical_blk
+                    _tag_skips = [
+                        _skip_pages * int(self._stage3_row_geometry[t][0])
+                        for t in transfer_tags[:fa_tag_count]
+                    ]
+                else:
+                    _tag_skips = [
+                        skip_tokens * (int(self._stage3_row_geometry[t][0]) // _blk)
+                        for t in transfer_tags[:fa_tag_count]
+                    ]
+                fa_skip_bytes = _tag_skips[0] if _tag_skips else 0
+                clip_kwargs["dst_skip_bytes"] = _tag_skips + [0] * (
+                    len(transfer_tags) - fa_tag_count
+                )
+            else:
+                fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
+                clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
+                    len(transfer_tags) - fa_tag_count
+                )
         # Bounded-staging window: a request with more FA pages than one lease
         # holds is pulled as a chain of sub-transfers (the source controller
         # slices every paged tag identically; state tags ride whole in the
@@ -7073,6 +7275,8 @@ class TPURaidenConnectorWorker:
             rank = self._local_raiden_transfer_rank()
             return rank, rank
         if stage3_enabled:
+            if _reshard_store_mode():
+                return self.tp_rank, self.tp_rank
             return self.tp_rank, self.dp_rank
         return self.tp_rank, self.tp_rank
 
@@ -7151,8 +7355,12 @@ class TPURaidenConnectorWorker:
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
-            if tag.startswith(rpm.TAG_FA):
+            if tag.startswith(
+                (rpm.TAG_FA, rpm.TAG_MLA_NOPE, rpm.TAG_MLA_ROPE, rpm.TAG_DSA_IDX)
+            ):
                 blocks = fa_pages
+            elif tag.startswith(rpm.TAG_DSPARK_SWA):
+                blocks = min(fa_pages, 4)
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
                 blocks = 1
             else:
@@ -7235,10 +7443,12 @@ class TPURaidenConnectorWorker:
                 )
                 layer_name = str(pool.layer_name)
                 table = group_of_layer.get(layer_name, layer_name)
-                if tag.startswith(rpm.TAG_FA):
+                if tag.startswith(
+                    (rpm.TAG_FA, rpm.TAG_MLA_NOPE, rpm.TAG_MLA_ROPE, rpm.TAG_DSA_IDX)
+                ):
                     fa_storages.add(storage)
-                elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(
-                    rpm.TAG_GDN_SSM
+                elif tag.startswith(
+                    (rpm.TAG_GDN_CONV, rpm.TAG_GDN_SSM, rpm.TAG_DSPARK_SWA)
                 ):
                     state_tables.setdefault(storage, set()).add(table)
                 else:

@@ -198,6 +198,22 @@ class DFlashProposer:
         """Receives the second output of a chunk's
         `_dflash_forward_and_sample`; `chunk_index` 0 starts a `propose`."""
 
+    def _propose_chunk_forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        chunk: DraftChunkInputs,
+        chunk_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the draft forward + sampling for one chunk inside `propose`."""
+        del chunk, chunk_index
+        return self._dflash_forward_and_sample(input_ids, positions, block_size)
+
+    def _finish_propose(self, chunks: list[DraftChunkInputs]) -> None:
+        """Hook called at the end of `propose` after all chunks complete."""
+        del chunks
+
     def load_model(self, target_model) -> None:
         """Load the draft model, share embeddings, and tag target layers."""
         # Tag the target model to extract aux hidden states
@@ -805,14 +821,15 @@ class DFlashProposer:
                     mesh=self.runner.mesh, vllm_config=self.vllm_config
                 ),
             ):
-                draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
+                draft_tokens_chunk, draft_aux = self._propose_chunk_forward(
+                    input_ids, positions, block_size, chunk, i
                 )
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
             self._observe_draft_aux(draft_aux, i, chunk)
         for _ in range(extra_chunks):
             self._dp_dummy_forward()
+        self._finish_propose(chunks)
 
         # 3. Extract K tokens from logits
         if return_device:

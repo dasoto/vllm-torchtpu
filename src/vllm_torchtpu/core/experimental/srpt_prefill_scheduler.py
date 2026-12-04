@@ -1625,7 +1625,14 @@ class SrptPrefillScheduler(AsyncScheduler):
             reserved = (
                 self._inflight_prefill_reserved_blocks() + self._spec_decode_step_blocks
             )
-        target_blocks = blocks_for(target, hit_tokens, target_tokens, hit_blocks.blocks)
+        target_already_allocated = any(
+            target.request_id in mgr.req_to_blocks
+            for mgr in coordinator.single_type_managers
+        )
+        target_hit_blocks = (
+            empty_blocks if target_already_allocated else hit_blocks.blocks
+        )
+        target_blocks = blocks_for(target, hit_tokens, target_tokens, target_hit_blocks)
         if self.scheduler_reserve_full_isl:
             full_num_tokens = min(target.num_tokens, self.max_model_len)
             target_blocks = max(
@@ -1633,7 +1640,7 @@ class SrptPrefillScheduler(AsyncScheduler):
                 coordinator.get_num_blocks_to_allocate(
                     request_id=target.request_id,
                     num_tokens=full_num_tokens,
-                    new_computed_blocks=hit_blocks.blocks,
+                    new_computed_blocks=target_hit_blocks,
                     num_encoder_tokens=0,
                     total_computed_tokens=hit_tokens,
                     num_local_computed_tokens=hit_tokens,

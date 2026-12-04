@@ -15,6 +15,7 @@
 import argparse
 import asyncio
 import codecs
+import hashlib
 import itertools
 import logging
 import os
@@ -405,6 +406,15 @@ def parse_args():
         help="How a request picks its decode instance once prefill returns: "
         "round_robin, or least_loaded (fewest requests in flight here).",
     )
+    parser.add_argument(
+        "--prefill-routing",
+        choices=["round_robin", "prefix_hash"],
+        default=os.getenv("PROXY_PREFILL_ROUTING", "round_robin"),
+        help="How a request picks its prefill instance (for 2P1D/xPyD): "
+        "round_robin (default) or prefix_hash (BLAKE2b affinity on the "
+        "leading prompt prefix so multi-turn follow-ups hit the same prefill "
+        "slice's Host-DRAM prefix cache).",
+    )
 
     args = parser.parse_args()
 
@@ -424,20 +434,59 @@ def parse_args():
     return args
 
 
-def get_next_client(app, service_type: str):
+def _prefix_hash_index(req_data: dict, num_instances: int) -> int:
+    """Deterministic prefix-affinity bucket for 2P1D/xPyD multi-turn routing."""
+    if num_instances <= 1:
+        return 0
+    key_material = ""
+    if "messages" in req_data and isinstance(req_data["messages"], list):
+        parts = []
+        for msg in req_data["messages"][:2]:
+            if isinstance(msg, dict):
+                c = msg.get("content", "")
+                if isinstance(c, str):
+                    parts.append(c)
+                elif isinstance(c, list):
+                    for item in c:
+                        if isinstance(item, dict) and isinstance(item.get("text"), str):
+                            parts.append(item["text"])
+        key_material = "\n".join(parts)[:2048]
+    elif "prompt" in req_data:
+        p = req_data["prompt"]
+        if isinstance(p, str):
+            key_material = p[:2048]
+        elif isinstance(p, list):
+            key_material = ",".join(str(x) for x in p[:512])
+    if not key_material:
+        return 0
+    digest = hashlib.blake2b(
+        key_material.encode("utf-8", errors="ignore"), digest_size=8
+    ).digest()
+    return int.from_bytes(digest, "little") % num_instances
+
+
+def get_next_client(app, service_type: str, req_data: dict | None = None):
     """
-    Get the next client in round-robin fashion.
+    Get the next client in round-robin or prefix-hash fashion.
 
     Args:
         app: The FastAPI app instance
         service_type: 'prefill'
+        req_data: Optional request JSON for prefix-hash routing
 
     Returns:
         The next client to use
     """
     if service_type == "prefill":
+        clients = app.state.prefill_clients
+        if (
+            getattr(global_args, "prefill_routing", "round_robin") == "prefix_hash"
+            and len(clients) > 1
+            and req_data is not None
+        ):
+            return clients[_prefix_hash_index(req_data, len(clients))]
         client_idx = next(app.state.prefill_iterator)
-        return app.state.prefill_clients[client_idx]
+        return clients[client_idx]
     else:
         raise ValueError(f"Unknown service type: {service_type}")
 
@@ -573,8 +622,8 @@ async def _handle_completions(api: str, request: Request):
             flush=True,
         )
 
-        # Get the next prefill client in round-robin fashion
-        prefill_client_info = get_next_client(request.app, "prefill")
+        # Get the prefill client (round-robin or prefix-hash affine for 2P1D)
+        prefill_client_info = get_next_client(request.app, "prefill", req_data)
         render_endpoint = _render_endpoint_for_api(api)
         if render_endpoint is not None:
             render_response = await render_completion_prompt(
@@ -715,6 +764,7 @@ async def models():
     return JSONResponse(status_code=response.status_code, content=response.json())
 
 
+@app.get("/health")
 @app.get("/healthcheck")
 async def healthcheck():
     """Simple endpoint to check if the server is running."""

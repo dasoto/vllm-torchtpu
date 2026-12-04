@@ -27,9 +27,11 @@ FIRST prediction position and every slot predicts the NEXT token — versus
 DFlash's 1 + K (anchor is bonus only). Speculators-format checkpoints set
 ``sample_from_anchor=False`` and keep the DFlash layout.
 
-PoC scope: greedy draft sampling only (argmax + d2t remap); probabilistic
-Gumbel-coupled sampling is not implemented. Adaptive verification scores the
-drafts with the checkpoint's confidence head (``adaptive_verification.py``).
+Supports both greedy draft sampling (argmax + d2t remap) and opt-in exact
+probabilistic drafting (``TPU_DSPARK_PROBABILISTIC_DRAFT=1``) that returns
+per-step draft distributions ``q`` for Leviathan rejection sampling
+(``u * q(x) < p(x)``). Adaptive verification scores the drafts with the
+checkpoint's confidence head (``adaptive_verification.py``).
 """
 
 from __future__ import annotations
@@ -41,11 +43,20 @@ import torch
 import torch.nn.functional as F
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.forward_context import set_forward_context
 
+from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import TEMPERATURE_EPS
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+    set_vllm_model_wrapper_context,
+)
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
+from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -57,6 +68,24 @@ class DraftConfidences(NamedTuple):
 
     chunks: list[torch.Tensor]
     spans: list[tuple[int, int]]
+
+
+class DraftProbs(NamedTuple):
+    """Fixed-shape ``[bank_rows, K, vocab_size]`` float32 draft probability
+    distributions from the previous proposal, paired with the host
+    ``req_id -> bank_row`` map for exact Leviathan rejection sampling."""
+
+    bank: torch.Tensor
+    req_id_to_row: dict[str, int]
+    num_spec_tokens: int
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _pad_draft_probs_bank(probs: torch.Tensor, bank_rows: int) -> torch.Tensor:
+    pad_rows = bank_rows - probs.shape[0]
+    if pad_rows <= 0:
+        return probs
+    return F.pad(probs, (0, 0, 0, 0, 0, pad_rows))
 
 
 class DSparkProposer(DFlashProposer):
@@ -87,6 +116,17 @@ class DSparkProposer(DFlashProposer):
         # this. Set by load_model once the checkpoint's heads are known.
         self.use_confidence_head = False
         self._draft_confidences: DraftConfidences | None = None
+        # Probabilistic DSpark drafting (exact Leviathan sampling for temp > 0).
+        self._probabilistic_draft_requested: bool = bool(
+            tpu_envs.TPU_DSPARK_PROBABILISTIC_DRAFT
+            or spec.draft_sample_method == "probabilistic"
+        )
+        self._probabilistic_draft_topp: bool = bool(
+            tpu_envs.TPU_DSPARK_PROBABILISTIC_DRAFT_TOPP
+        )
+        self._probabilistic_draft_enabled: bool = False
+        self._pending_draft_probs: list[tuple[torch.Tensor, int, int]] | None = None
+        self._draft_probs: DraftProbs | None = None
         # Optional `(v_start, v_end)` vocab slice for opt-in TP-sharded Markov
         # greedy argmax; resolved once in load_model() outside torch.compile.
         self._tp_sharded_markov_span: tuple[int, int] | None = None
@@ -169,6 +209,50 @@ class DSparkProposer(DFlashProposer):
                 v_start,
                 v_end,
             )
+        if self._probabilistic_draft_requested:
+            draft_hf = self.speculative_config.draft_model_config.hf_config
+            d2t = getattr(self.draft_model, "d2t", None)
+            if d2t is None and hasattr(self.draft_model, "model"):
+                d2t = getattr(self.draft_model.model, "d2t", None)
+            draft_vocab = int(
+                getattr(draft_hf, "draft_vocab_size", 0) or self.runner.vocab_size
+            )
+            if (
+                d2t is None
+                and draft_vocab == int(self.runner.vocab_size)
+                and self._tp_sharded_markov_span is None
+            ):
+                self._probabilistic_draft_enabled = True
+                logger.info(
+                    "DSpark: enabled exact probabilistic drafting "
+                    "(vocab=%d, top_p=%s, K=%d).",
+                    draft_vocab,
+                    self._probabilistic_draft_topp,
+                    self.speculative_config.num_speculative_tokens,
+                )
+            else:
+                logger.warning(
+                    "DSpark: probabilistic drafting requested but unavailable "
+                    "(d2t=%s, draft_vocab=%d, target_vocab=%d, tp_sharded_markov=%s); "
+                    "falling back to greedy drafting.",
+                    d2t is not None,
+                    draft_vocab,
+                    int(self.runner.vocab_size),
+                    self._tp_sharded_markov_span is not None,
+                )
+
+    def can_probabilistic_draft(self) -> bool:
+        return self._probabilistic_draft_enabled and self.draft_model is not None
+
+    def _prob_bank_rows(self) -> int:
+        buckets = self.draft_forward_buckets()
+        max_draft_reqs = max(buckets) // self.block_size if buckets else 0
+        return max(int(self.runner.max_num_reqs), int(max_draft_reqs))
+
+    def take_draft_probs(self) -> DraftProbs | None:
+        """Consume and clear the previous proposal's draft_probs bank."""
+        probs, self._draft_probs = self._draft_probs, None
+        return probs
 
     def _detect_tp_sharded_markov_span(self) -> tuple[int, int] | None:
         """Return `(v_start, v_end)` when explicitly opted in via
@@ -340,3 +424,286 @@ class DSparkProposer(DFlashProposer):
             torch.stack(markov_embeds, dim=1).flatten(0, 1),
         )
         return draft_tokens_chunk, confidence.view(padded_num_reqs, -1)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _dspark_forward_and_sample_probabilistic(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        gumbel_u: torch.Tensor,
+        block_size: int,
+        apply_topk_topp: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Backbone forward + sequential probabilistic Markov sampling, in-graph.
+
+        Draws exact categorical samples from ``q = softmax(mask(logits / T))``
+        using synchronized exponential race noise (matching ``RejectionSampler``)
+        and returns ``(draft_tokens_chunk, draft_probs_chunk, aux_out)`` so
+        ``RejectionSampler`` runs exact Leviathan verification ``u * q < p``.
+        """
+        assert self.draft_model is not None
+        hidden = self.draft_model.model(
+            input_ids=input_ids,
+            positions=positions,
+        )
+
+        padded_num_reqs = hidden.shape[0] // block_size
+        valid_hidden = hidden[: padded_num_reqs * block_size]
+        ids_3d = input_ids[: padded_num_reqs * block_size].view(
+            padded_num_reqs, block_size
+        )
+        prev = ids_3d[:, 0]
+        sample_start = 0 if self.sample_from_anchor else 1
+
+        logits = self.draft_model.compute_draft_logits(valid_hidden)
+        logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
+
+        is_greedy_row = temperatures.squeeze(-1) == 0
+        inv_temp = 1.0 / (temperatures.to(torch.float32) + TEMPERATURE_EPS)
+        f32_tiny = torch.finfo(torch.float32).tiny
+        f32_max = 1.0 - torch.finfo(torch.float32).eps
+
+        draft_tokens = []
+        draft_probs = []
+        markov_embeds = []
+        for idx, i in enumerate(range(sample_start, block_size)):
+            markov_embed = self.draft_model.markov_embed(prev)
+            bias = self.draft_model.markov_bias(markov_embed)
+            step_logits = logits_3d[:, i] + bias
+            greedy_id = step_logits.argmax(dim=-1)
+
+            scaled = step_logits.to(torch.float32) * inv_temp
+            if apply_topk_topp:
+                masked = apply_top_k_top_p(scaled, top_k, top_p, 0)
+            else:
+                masked = scaled
+            probs = torch.softmax(masked, dim=-1)
+
+            u_i = torch.clamp(gumbel_u[:, idx, :], min=f32_tiny, max=f32_max)
+            exp_noise = -torch.log(u_i)
+            sampled_id = torch.argmax(probs / (exp_noise + f32_tiny), dim=-1)
+            draft_id = torch.where(is_greedy_row, greedy_id, sampled_id)
+
+            step = self.draft_model.map_draft_to_target(draft_id)
+            draft_tokens.append(step)
+            draft_probs.append(probs)
+            markov_embeds.append(markov_embed)
+            prev = step
+
+        draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
+        draft_probs_chunk = torch.stack(draft_probs, dim=1)
+
+        if not self.use_confidence_head:
+            return draft_tokens_chunk, draft_probs_chunk, hidden
+        sampled_hidden = valid_hidden.view(padded_num_reqs, block_size, -1)[
+            :, sample_start:
+        ]
+        confidence = self.draft_model.compute_confidence(
+            sampled_hidden.flatten(0, 1),
+            torch.stack(markov_embeds, dim=1).flatten(0, 1),
+        )
+        return draft_tokens_chunk, draft_probs_chunk, confidence.view(padded_num_reqs, -1)
+
+    def _build_draft_sampling_params(
+        self, start_index: int, num_reqs: int, padded_num_reqs: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        runner = self.runner
+        temps_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
+        top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
+        top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
+
+        end_index = start_index + num_reqs
+        temps_cpu[:num_reqs].copy_(
+            runner.input_batch.temperature_cpu_tensor[start_index:end_index].to(
+                torch.float32
+            )
+        )
+        active_top_k = runner.input_batch.top_k_cpu_tensor[start_index:end_index]
+        top_k_cpu[:num_reqs].copy_(
+            torch.where(
+                active_top_k >= runner.vocab_size,
+                torch.zeros_like(active_top_k),
+                active_top_k,
+            )
+        )
+        top_p_cpu[:num_reqs].copy_(
+            runner.input_batch.top_p_cpu_tensor[start_index:end_index]
+        )
+        return (
+            temps_cpu.unsqueeze(1).to(runner.device, non_blocking=True),
+            top_k_cpu.unsqueeze(1).to(runner.device, non_blocking=True),
+            top_p_cpu.unsqueeze(1).to(runner.device, non_blocking=True),
+        )
+
+    def _propose_chunk_forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        chunk: DraftChunkInputs,
+        chunk_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if chunk_index == 0:
+            self._pending_draft_probs = None
+        if not self.can_probabilistic_draft() or self.runner.input_batch.all_greedy:
+            return self._dflash_forward_and_sample(input_ids, positions, block_size)
+
+        runner = self.runner
+        padded_num_reqs = input_ids.shape[0] // block_size
+        k = self.speculative_config.num_speculative_tokens
+        temperatures, top_k, top_p = self._build_draft_sampling_params(
+            chunk.start_index, chunk.num_reqs, padded_num_reqs
+        )
+        sampling_generator = runner._get_sampling_generator()
+        gumbel_u = torch.rand(
+            (padded_num_reqs, k, runner.vocab_size),
+            dtype=torch.float32,
+            device=runner.device,
+            generator=sampling_generator,
+        )
+        apply_topk_topp = (
+            self._probabilistic_draft_topp and runner._sampler_applies_topk_topp()
+        )
+        draft_tokens_chunk, draft_probs_chunk, draft_aux = (
+            self._dspark_forward_and_sample_probabilistic(
+                input_ids,
+                positions,
+                temperatures,
+                top_k,
+                top_p,
+                gumbel_u,
+                block_size,
+                apply_topk_topp,
+            )
+        )
+        if self._pending_draft_probs is None:
+            self._pending_draft_probs = []
+        self._pending_draft_probs.append(
+            (draft_probs_chunk, chunk.start_index, chunk.num_reqs)
+        )
+        return draft_tokens_chunk, draft_aux
+
+    def _finish_propose(self, chunks: list[DraftChunkInputs]) -> None:
+        del chunks
+        pending, self._pending_draft_probs = self._pending_draft_probs, None
+        if not pending or len(pending) != 1:
+            # Multi-chunk proposals are rare (prefill mixes); fall back to
+            # one-hot verify for the next step rather than dynamically slicing.
+            self._draft_probs = None
+            return
+        probs, start_index, num_reqs = pending[0]
+        bank_rows = self._prob_bank_rows()
+        if probs.shape[0] > bank_rows:
+            self._draft_probs = None
+            return
+        bank = (
+            probs
+            if probs.shape[0] == bank_rows
+            else _pad_draft_probs_bank(probs, bank_rows)
+        )
+        req_ids = self.runner.input_batch.req_ids
+        req_id_to_row = {req_ids[start_index + r]: r for r in range(num_reqs)}
+        self._draft_probs = DraftProbs(
+            bank=bank,
+            req_id_to_row=req_id_to_row,
+            num_spec_tokens=self.speculative_config.num_speculative_tokens,
+        )
+
+    @torch.no_grad()
+    def precompile(self) -> None:
+        super().precompile()
+        if not self.can_probabilistic_draft():
+            return
+        runner = self.runner
+        block_size = self.block_size
+        k = self.speculative_config.num_speculative_tokens
+        bank_rows = self._prob_bank_rows()
+        topp_variants = (False, True) if self._probabilistic_draft_topp else (False,)
+        logger.info(
+            "Precompiling DSpark probabilistic draft graphs (buckets=%s, topp=%s)...",
+            self.draft_forward_buckets(),
+            topp_variants,
+        )
+        with runner._precompile_timed("dspark probabilistic draft"):
+            for num_tokens in self.draft_forward_buckets():
+                actual_num_reqs = num_tokens // block_size
+                input_ids = torch.zeros((num_tokens,), dtype=torch.int32).to(
+                    runner.device
+                )
+                positions = torch.zeros((num_tokens,), dtype=torch.int32).to(
+                    runner.device
+                )
+                num_tokens_per_req = num_tokens // actual_num_reqs
+                query_start_loc = torch.cumsum(
+                    torch.tensor([0] + [num_tokens_per_req] * actual_num_reqs, dtype=torch.int32),
+                    dim=0,
+                    dtype=torch.int32,
+                ).to(runner.device)
+                seq_lens = (
+                    torch.ones((actual_num_reqs,), dtype=torch.int32).to(runner.device)
+                    * num_tokens_per_req
+                )
+                request_distribution = torch.tensor(
+                    [0, 0, actual_num_reqs], dtype=torch.int32
+                ).to(runner.device)
+                temperatures = torch.ones(
+                    (actual_num_reqs, 1), dtype=torch.float32
+                ).to(runner.device)
+                top_k = torch.zeros((actual_num_reqs, 1), dtype=torch.int32).to(
+                    runner.device
+                )
+                top_p = torch.ones((actual_num_reqs, 1), dtype=torch.float32).to(
+                    runner.device
+                )
+                gumbel_u = torch.full(
+                    (actual_num_reqs, k, runner.vocab_size),
+                    0.5,
+                    dtype=torch.float32,
+                ).to(runner.device)
+                model_len_flags = (
+                    (True, False) if runner.most_model_len is not None else (True,)
+                )
+                for use_max_model_len in model_len_flags:
+                    per_layer_attn_metadata = self._build_attn_metadata_for_draft(
+                        num_reqs=actual_num_reqs,
+                        start_index=0,
+                        use_max_model_len=use_max_model_len,
+                        seq_lens=seq_lens,
+                        query_start_loc=query_start_loc,
+                        request_distribution=request_distribution,
+                        position_ids_override=positions,
+                        padded_num_reqs=actual_num_reqs,
+                    )
+                    token_padding.mark_padding(0, num_tokens)
+                    with (
+                        set_forward_context(
+                            per_layer_attn_metadata,
+                            self.vllm_config,
+                            num_tokens=num_tokens,
+                            num_tokens_across_dp=runner._dp_num_tokens_across_dp(
+                                num_tokens
+                            ),
+                        ),
+                        set_vllm_model_wrapper_context(
+                            mesh=runner.mesh, vllm_config=self.vllm_config
+                        ),
+                    ):
+                        for apply_topk_topp in topp_variants:
+                            toks, probs, _ = (
+                                self._dspark_forward_and_sample_probabilistic(
+                                    input_ids,
+                                    positions,
+                                    temperatures,
+                                    top_k,
+                                    top_p,
+                                    gumbel_u,
+                                    block_size,
+                                    apply_topk_topp,
+                                )
+                            )
+                            if actual_num_reqs < bank_rows:
+                                probs = _pad_draft_probs_bank(probs, bank_rows)
+                            synchronize_tensors([toks, probs], wait=True)

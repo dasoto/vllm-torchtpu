@@ -88,6 +88,9 @@ if TYPE_CHECKING:
     TPU_RAIDEN_RESHARD_PORT_BASE: int = 27000
     TPU_RAIDEN_STORE_DISPATCH_PORT_BASE: int = 27100
     TPU_RAIDEN_PREFIX_AWARE_LOAD: bool = False
+    TPU_RAIDEN_EXCLUDE_DRAFT_SWA: bool = False
+    TPU_DSPARK_PROBABILISTIC_DRAFT: bool = False
+    TPU_DSPARK_PROBABILISTIC_DRAFT_TOPP: bool = True
     USE_MOE_SPARSE_CORE: bool = True
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
@@ -1474,6 +1477,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # DSpark probabilistic drafting: sample drafts from the Markov-biased
+    # distribution q (with temperature and optional top-k/top-p) and pass
+    # float32 draft_probs into RejectionSampler for exact Leviathan
+    # probabilistic verification on non-greedy steps (greedy batches keep the
+    # zero-overhead argmax fast path).
+    "TPU_DSPARK_PROBABILISTIC_DRAFT": env_bool(
+        "TPU_DSPARK_PROBABILISTIC_DRAFT", default=False
+    ),
+    # Apply per-request top-k / top-p masking to draft logits inside
+    # probabilistic DSpark drafting (default True to align draft q with
+    # nucleus-truncated target p).
+    "TPU_DSPARK_PROBABILISTIC_DRAFT_TOPP": env_bool(
+        "TPU_DSPARK_PROBABILISTIC_DRAFT_TOPP", default=True
+    ),
+    # Exclude local non-DCP draft SlidingWindowSpec layers (e.g., DSpark SWA)
+    # from Raiden Stage-3 pool manifests when prefill runs without a drafter.
+    "TPU_RAIDEN_EXCLUDE_DRAFT_SWA": env_bool(
+        "TPU_RAIDEN_EXCLUDE_DRAFT_SWA", default=False
     ),
 }
 
