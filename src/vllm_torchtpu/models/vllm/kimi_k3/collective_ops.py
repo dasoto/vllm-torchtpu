@@ -511,8 +511,19 @@ class GenericSPCollectives:
     def __init__(self, tp_group=None) -> None:
         from vllm_torchtpu import envs
         from vllm_torchtpu.distributed.ep_mesh import ep_sorted_gather_group
+        from vllm_torchtpu.distributed.intra_chip import get_tp_hamiltonian_ring_group
 
-        self.base = tp_group if tp_group is not None else get_tp_group()
+        base = tp_group if tp_group is not None else get_tp_group()
+        tp_full = get_tp_group()
+        if (
+            tp_full is not None
+            and int(base.world_size) == int(tp_full.world_size)
+            and tuple(getattr(base, "ranks", ())) == tuple(getattr(tp_full, "ranks", ()))
+        ):
+            ring = get_tp_hamiltonian_ring_group()
+            if ring is not None:
+                base = ring
+        self.base = base
         self.world_size = int(self.base.world_size)
         self.rank_in_group = int(self.base.rank_in_group)
         self._sorted_ep_group = None

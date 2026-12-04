@@ -49,12 +49,29 @@ from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs, weight_by_lse
 from vllm_torchtpu.distributed.pcp import get_pcp_group
 
 
+def _maybe_hamiltonian_ring(group: Any | None) -> Any | None:
+    if group is None or int(group.world_size) <= 1:
+        return group
+    from vllm_torchtpu.distributed.intra_chip import get_tp_hamiltonian_ring_group_cached
+
+    ring = get_tp_hamiltonian_ring_group_cached()
+    if (
+        ring is not None
+        and int(ring.world_size) == int(group.world_size)
+        and set(getattr(ring, "ranks", ())) == set(getattr(group, "ranks", ()))
+    ):
+        return ring
+    return group
+
+
 def _get_head_group(spans_pcp: bool) -> Any | None:
     """The group whose ranks hold distinct query head slices: TP when DCP
     spans TP x PCP (the PCP manager), else DCP."""
     # From the caller, not the group sizes: looking a group up can fail an
     # assert, which `torch.compile` cannot trace.
-    return get_tp_group_or_none() if spans_pcp else get_dcp_group()
+    if spans_pcp:
+        return get_tp_group_or_none()
+    return _maybe_hamiltonian_ring(get_dcp_group())
 
 
 def all_gather_heads(q: torch.Tensor, spans_pcp: bool = False) -> torch.Tensor:
@@ -83,15 +100,16 @@ def all_gather_heads(q: torch.Tensor, spans_pcp: bool = False) -> torch.Tensor:
         and q.shape[-1] >= 256
     ):
         if os.environ.get("TPU_K3_SP_FP8_AG", "0") == "1":
-            q_f32 = q.to(torch.float32)
-            scale = q_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 448.0
+            amax = q.abs().amax(dim=-1, keepdim=True).to(torch.float32).clamp(min=1e-6)
+            inv_scale = (448.0 / amax).to(torch.bfloat16)
+            scale = (amax / 448.0).to(torch.bfloat16)
             qq = (
-                torch.clamp(q_f32 / scale, -448.0, 448.0)
+                torch.clamp(q * inv_scale, -448.0, 448.0)
                 .to(torch.float8_e4m3fn)
                 .view(torch.int8)
             )
             qq_g = group.all_gather(qq.contiguous(), dim=1)
-            s_g = group.all_gather(scale.to(torch.bfloat16).contiguous(), dim=1)
+            s_g = group.all_gather(scale.contiguous(), dim=1)
             return qq_g.view(torch.float8_e4m3fn).to(torch.bfloat16) * s_g
         if os.environ.get("TPU_K3_SP_INT8_AG", "0") == "1":
             q_f32 = q.to(torch.float32)
@@ -163,7 +181,7 @@ def merge_lse_partials_scatter_heads(
       `[num_tokens, tp_local_num_heads, kv_lora_rank]` in `output.dtype` --
       this rank's head slice of the whole-context result.
     """
-    group = get_dcp_group()
+    group = _maybe_hamiltonian_ring(get_dcp_group()) if not spans_pcp else get_dcp_group()
     if group is None or int(group.world_size) == 1:
         return output
 

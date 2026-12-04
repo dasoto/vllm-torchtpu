@@ -248,6 +248,14 @@ class KimiModel(nn.Module):
         self.sp_moe_chunks = (
             max(1, envs.TPU_K3_GENERIC_SP_MOE_CHUNKS) if self.generic_sp else 1
         )
+        import os
+
+        if os.environ.get("TPU_K3_HAMILTONIAN_RS", "0") == "1":
+            from vllm_torchtpu.distributed.intra_chip import (
+                get_tp_hamiltonian_ring_group,
+            )
+
+            get_tp_hamiltonian_ring_group()
         if self.sp_prefill:
             assert parallel is not None
             if (

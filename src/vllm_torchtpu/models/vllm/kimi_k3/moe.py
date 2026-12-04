@@ -199,6 +199,9 @@ class KimiMoE(nn.Module):
                 raise ValueError("K3 SP prefill needs a physical two-core chip group")
         elif self.generic_sp:
             from vllm.distributed import get_tp_group
+            from vllm_torchtpu.distributed.intra_chip import (
+                get_tp_hamiltonian_ring_group,
+            )
 
             self.prefill_group = GenericSPCollectives()
             self.sp_moe_chunks = max(1, envs.TPU_K3_GENERIC_SP_MOE_CHUNKS)
@@ -214,7 +217,11 @@ class KimiMoE(nn.Module):
                 )
                 else None
             )
-            self.shared_group = subgroup if subgroup is not None else get_tp_group()
+            self.shared_group = (
+                subgroup
+                if subgroup is not None
+                else (get_tp_hamiltonian_ring_group() or get_tp_group())
+            )
 
         self._fuse_generic_sp_up_proj = (
             self.generic_sp

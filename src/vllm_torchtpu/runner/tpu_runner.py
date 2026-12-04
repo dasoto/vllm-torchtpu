@@ -8487,15 +8487,19 @@ class TPUModelRunner(GPUModelRunner):
                         tok_bucket(R * block),
                     )
                 )
-            if mixed and max_seqs >= R + 1 and budget >= R * (1 + K) + 1:
-                keys.append(
-                    (
-                        "mixed",
-                        _get_padded_num_reqs_with_upper_limit(R + 1, max_reqs),
-                        tok_bucket(R * (1 + K) + 1),
-                        tok_bucket((R + 1) * block),
-                    )
-                )
+            if mixed:
+                for m_pref in (1, 2):
+                    if max_seqs >= R + m_pref and budget >= R * (1 + K) + m_pref:
+                        keys.append(
+                            (
+                                f"mixed_{m_pref}",
+                                _get_padded_num_reqs_with_upper_limit(
+                                    R + m_pref, max_reqs
+                                ),
+                                tok_bucket(R * (1 + K) + m_pref),
+                                tok_bucket((R + m_pref) * block),
+                            )
+                        )
             new = [k for k in keys if k not in seen]
             if new:
                 seen.update(new)
@@ -8742,7 +8746,10 @@ class TPUModelRunner(GPUModelRunner):
         rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
         mix_rid = f"__spec_warmup_b{R}_mix"
         mix_ids: list[str] = []
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        sp = SamplingParams(
+            temperature=0.0 if greedy else 1.0,
+            top_p=1.0 if greedy else 0.95,
+        )
         logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
         try:
             # Match the low-block working set that vLLM's LIFO reuse of freed
@@ -8805,37 +8812,42 @@ class TPUModelRunner(GPUModelRunner):
                 self.sample_tokens(None)
                 self.take_draft_token_ids()
                 nct = [x + 1 for x in nct]
-            if (
-                mixed
-                and max_seqs >= R + 1
-                and int(self.max_num_tokens) - R * (1 + K) >= P
-            ):
-                # Mixed verify+prefill steps at the full step budget: R verify
-                # windows plus one prefill chunk filling the budget, then two
-                # prefill requests sharing the step while the first finishes.
-                # Saturated serving runs both shapes; the decode-only steps
-                # above never compile them.
-                P_mix = int(self.max_num_tokens) - R * (1 + K)
-                P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
-                mix_max_pos = min(self.max_model_len, P_mix + 1 + K)
-                mix_nblks = [
-                    g.kv_cache_spec.max_num_blocks_per_req(
-                        self.vllm_config, mix_max_pos
-                    )
-                    for g in self.kv_cache_config.kv_cache_groups
-                ]
-                mix_nblk = max(mix_nblks)
-                variants = [[P_mix]]
-                if max_seqs >= R + 2 and P_mix >= 2 * P:
-                    variants.append([P_mix // 2, P_mix - P_mix // 2])
+            if mixed and max_seqs >= R + 1 and int(self.max_num_tokens) - R * (1 + K) >= 1:
+                # Mixed verify+prefill steps:
+                # 1) Small 1-token boundary arrivals ([1], [1, 1]) that keep
+                #    total tokens in decode-sized buckets (e.g. 96/256 in 1P1D
+                #    disaggregated decode) so _tpu_build_dflash_inputs_next_tokens
+                #    and compute_selected_logits never cold-compile during serving.
+                # 2) Full step-budget prefill chunks ([P_mix], [P_mix/2, ...])
+                #    for monolithic chunked-prefill serving.
+                variants: list[list[int]] = [[1]]
+                if (
+                    max_seqs >= R + 2
+                    and int(self.max_num_tokens) - R * (1 + K) >= 2
+                ):
+                    variants.append([1, 1])
+                if int(self.max_num_tokens) - R * (1 + K) >= P:
+                    P_mix = int(self.max_num_tokens) - R * (1 + K)
+                    P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
+                    variants.append([P_mix])
+                    if max_seqs >= R + 2 and P_mix >= 2 * P:
+                        variants.append([P_mix // 2, P_mix - P_mix // 2])
                 prev_ids: list[str] = []
-                base_lo = 1 + R * nblk
+                next_lo = 1 + R * nblk
                 for vi, plist in enumerate(variants):
-                    if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
+                    v_max_pos = min(self.max_model_len, max(plist) + 1 + K)
+                    v_nblks = [
+                        g.kv_cache_spec.max_num_blocks_per_req(
+                            self.vllm_config, v_max_pos
+                        )
+                        for g in self.kv_cache_config.kv_cache_groups
+                    ]
+                    v_nblk = max(v_nblks)
+                    if top <= next_lo + len(plist) * v_nblk + 1:
                         break
                     extras = []
                     for k_, Pk in enumerate(plist):
-                        lo = base_lo + (vi * 2 + k_) * mix_nblk
+                        lo = next_lo + k_ * v_nblk
                         extras.append(
                             NewRequestData(
                                 req_id=f"{mix_rid}{vi}_{k_}",
@@ -8844,12 +8856,13 @@ class TPUModelRunner(GPUModelRunner):
                                 sampling_params=sp,
                                 pooling_params=None,
                                 block_ids=tuple(
-                                    list(range(lo, lo + g_nblk)) for g_nblk in mix_nblks
+                                    list(range(lo, lo + g_nblk)) for g_nblk in v_nblks
                                 ),
                                 num_computed_tokens=0,
                                 lora_request=None,
                             )
                         )
+                    next_lo += len(plist) * v_nblk
                     mix_ids.extend(e.req_id for e in extras)
                     all_token_ids = _spec_warmup_all_token_ids(rids, nct)
                     creq = CachedRequestData(
@@ -8935,7 +8948,10 @@ class TPUModelRunner(GPUModelRunner):
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
         block_ids = tuple(block_ids_per_group)
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        sp = SamplingParams(
+            temperature=0.0 if greedy else 1.0,
+            top_p=1.0 if greedy else 0.95,
+        )
         try:
             # ---- prefill ----
             new_req = NewRequestData(
